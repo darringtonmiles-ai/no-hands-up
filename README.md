@@ -46,7 +46,7 @@ Open http://localhost:3000/teacher on your computer. Pupils on the same Wi-Fi ca
 
 | You want to… | Do this |
 |---|---|
-| Get pupils in | Board shows the join code at the start. Pupils go to your address and type it. |
+| Get pupils in | Board shows the join code at the start. Pupils go to your address, type it, tap their name and enter their PIN. |
 | Ask about the question on your slide | Leave the question box empty, pick the answer type, then **Ask the class**. Pupils see "Answer the question on the board". |
 | Use prepared questions | Under *Prepared questions*, pick a set and press **Ask** next to each one. Asked ones are crossed off. |
 | Show good answers | Press **Pick** on the answers you want, then **Show N on board**. Use **Present** (same screen) or **Open board window** (second screen). |
@@ -57,13 +57,13 @@ Open http://localhost:3000/teacher on your computer. Pupils on the same Wi-Fi ca
 | Multiple choice | Tap a letter to mark the right answer, then **Show results on board**, then **Reveal answer**. |
 | Finish | Press **End lesson**. Pupils get a **Download my lesson notes** button. |
 
-Pupils who rejoin with the same name, for example on a different iPad, are matched back to their record. If two pupils share a name, ask them to add an initial.
+**Pupil names and PINs.** On the *Pupils* tab, paste each class list once, one name per line. When pupils join, they type the class code, tap their name, and choose a 4-digit PIN the first time. After that their name only opens with their PIN, so nobody can answer as someone else, and their iPad remembers them so they rarely need it. If a pupil forgets their PIN, press **Reset PIN** and they choose a new one. Pupils whose name isn't on the list can type it themselves. If someone ends up on the list twice (e.g. "Sam" and "Sam K"), use **Merge into…** to combine their answers and stars.
 
 ---
 
 ## Data protection (UK GDPR)
 
-- **What's stored:** pupils' names as typed, their answers and drawings, your stars and comments. No email addresses, passwords or accounts for pupils. No tracking or analytics.
+- **What's stored:** pupils' names, their answers and drawings, your stars and comments, and each pupil's 4-digit PIN (stored only in scrambled form, so nobody can read it back, including you). No email addresses or accounts for pupils. No tracking or analytics.
 - **Where:** only on your host's server, in the folder set by `DATA_DIR`. Choose an EU or UK region where offered. The Render setup uses Frankfurt.
 - **Who sees what:** pupils see only their own answers and comments, plus answers you put on the board. The board hides names unless you turn them on. Handwritten answers can only be opened by you and the pupil who wrote them.
 - **Deleting:** *Pupils* tab, then **Remove and delete data**, permanently deletes that pupil's answers, drawings and stars. Archiving a class hides it but keeps its data.

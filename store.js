@@ -89,6 +89,7 @@ function exportBackup() {
   }
   const copy = JSON.parse(JSON.stringify(db));
   copy.sessions = {};
+  // PINs are hashed, so they are safe to keep in the backup.
   return JSON.stringify({ app: 'hands-up', exportedAt: Date.now(), db: copy, media });
 }
 

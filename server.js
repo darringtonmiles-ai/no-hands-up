@@ -5,7 +5,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
 const store = require('./store');
-const { lessonPdf } = require('./pdf');
+// pdf.js is loaded only when a PDF is downloaded, so a PDF problem can never stop the app starting.
+const lessonPdf = (...args) => require('./pdf').lessonPdf(...args);
 
 const PORT = process.env.PORT || 3000;
 const app = express();
@@ -271,7 +272,7 @@ app.get('/api/lessons/:id/record.pdf', requireTeacher, (req, res) => {
 
 // Pupils
 app.get('/api/classes/:id/pupils', requireTeacher, (req, res) => {
-  res.json(leaderboard(req.params.id, 0).map((r) => ({ ...r, online: isOnline(r.id) })));
+  res.json(leaderboard(req.params.id, 0).map((r) => ({ ...r, online: isOnline(r.id), hasPin: !!(db().students[r.id] || {}).pin })));
 });
 app.patch('/api/pupils/:id', requireTeacher, (req, res) => {
   const s = db().students[req.params.id];
@@ -284,6 +285,68 @@ app.patch('/api/pupils/:id', requireTeacher, (req, res) => {
   broadcast(s.classId);
   res.json({ ok: true });
 });
+// Add pupils from a pasted list (one name per line). Existing names are skipped.
+app.post('/api/classes/:id/pupils', requireTeacher, (req, res) => {
+  const cls = db().classes[req.params.id];
+  if (!cls) return res.status(404).json({ error: 'Class not found' });
+  const names = String(req.body.names || '').split(/\r?\n/).map((n) => clean(n, 40)).filter((n) => n.length >= 2);
+  let added = 0;
+  for (const name of names) {
+    const key = nameKey(name);
+    if (Object.values(db().students).some((x) => x.classId === cls.id && x.nameKey === key && !x.removed)) continue;
+    const s = { id: store.id(), classId: cls.id, name, nameKey: key, token: store.id(24), createdAt: now() };
+    db().students[s.id] = s;
+    added++;
+  }
+  store.save();
+  broadcast(cls.id);
+  res.json({ ok: true, added, skipped: names.length - added });
+});
+
+// Reset a pupil's PIN: signs them out everywhere; they choose a new PIN next time they join.
+app.post('/api/pupils/:id/reset-pin', requireTeacher, (req, res) => {
+  const s = db().students[req.params.id];
+  if (!s) return res.status(404).json({ error: 'Pupil not found' });
+  s.pin = null;
+  s.token = store.id(24);
+  pinFails.delete(s.id);
+  for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === s.id) { sock.emit('signedOut'); sock.disconnect(true); }
+  store.save();
+  broadcast(s.classId);
+  res.json({ ok: true });
+});
+
+// Merge two records of the same pupil (e.g. "Sam" and "Sam K"). Answers, drawings and stars move across.
+app.post('/api/pupils/:id/merge', requireTeacher, (req, res) => {
+  const from = db().students[req.params.id];
+  const into = db().students[req.body.intoId];
+  if (!from || !into || from.id === into.id || from.classId !== into.classId) return res.status(400).json({ error: 'Pick another pupil in the same class' });
+  const intoQs = new Set(Object.values(db().answers).filter((a) => a.studentId === into.id).map((a) => a.questionId));
+  let moved = 0;
+  for (const a of Object.values(db().answers)) {
+    if (a.studentId !== from.id) continue;
+    if (intoQs.has(a.questionId)) {
+      // Both answered the same question: keep the one already on the target, unless only this one was starred.
+      const other = Object.values(db().answers).find((x) => x.studentId === into.id && x.questionId === a.questionId);
+      if (a.starred && !other.starred) {
+        if (other.drawing) store.removeMedia(other.drawing);
+        delete db().answers[other.id];
+        a.studentId = into.id; moved++;
+      } else {
+        if (a.drawing) store.removeMedia(a.drawing);
+        delete db().answers[a.id];
+      }
+    } else { a.studentId = into.id; moved++; }
+  }
+  const cls = db().classes[from.classId];
+  if (cls) delete liveOf(cls).hands[from.id];
+  for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === from.id) { sock.emit('signedOut'); sock.disconnect(true); }
+  delete db().students[from.id];
+  store.save();
+  broadcast(into.classId);
+  res.json({ ok: true, moved });
+});
+
 // Remove a pupil and permanently delete everything they have written (answers, drawings, stars).
 app.delete('/api/pupils/:id', requireTeacher, (req, res) => {
   const s = db().students[req.params.id];
@@ -390,19 +453,59 @@ app.post('/api/restore', requireTeacher, express.text({ limit: '500mb', type: '*
 });
 
 // ---------- pupils ----------
-app.post('/api/join', (req, res) => {
-  const code = clean(req.body.code, 10).toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const name = clean(req.body.name, 40);
-  const cls = Object.values(db().classes).find((c) => c.code === code && !c.archived);
+// Joining: class code -> tap your name from the class list -> PIN.
+// The first time a pupil uses their name they choose a 4-digit PIN; after that the name needs it.
+// Their iPad remembers them (cookie), so the PIN is only needed on a new or shared device.
+const classByCode = (raw) => {
+  const code = clean(raw, 10).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return Object.values(db().classes).find((c) => c.code === code && !c.archived);
+};
+const classPupils = (classId) => Object.values(db().students)
+  .filter((s) => s.classId === classId && !s.removed).sort((a, b) => a.name.localeCompare(b.name));
+const pinHash = (pin, salt) => crypto.scryptSync(String(pin), salt, 24).toString('hex');
+const pinFails = new Map(); // studentId -> { n, until }
+
+app.post('/api/class-lookup', (req, res) => {
+  const cls = classByCode(req.body.code);
   if (!cls) return res.status(404).json({ error: 'No class has that code. Check the code on the board' });
-  if (name.length < 2) return res.status(400).json({ error: 'Type your name (at least 2 letters)' });
-  const key = nameKey(name);
-  let s = Object.values(db().students).find((x) => x.classId === cls.id && x.nameKey === key && !x.removed);
-  if (!s) {
-    s = { id: store.id(), classId: cls.id, name, nameKey: key, token: store.id(24), createdAt: now() };
-    db().students[s.id] = s;
-    store.save();
+  res.json({ className: cls.name, pupils: classPupils(cls.id).map((s) => ({ id: s.id, name: s.name, hasPin: !!s.pin })) });
+});
+
+app.post('/api/join', (req, res) => {
+  const cls = classByCode(req.body.code);
+  if (!cls) return res.status(404).json({ error: 'No class has that code. Check the code on the board' });
+  let s = null;
+  if (req.body.studentId) {
+    s = db().students[req.body.studentId];
+    if (!s || s.classId !== cls.id || s.removed) return res.status(404).json({ error: 'That name is no longer on the list. Ask your teacher' });
+  } else {
+    const name = clean(req.body.name, 40);
+    if (name.length < 2) return res.status(400).json({ error: 'Type your name (at least 2 letters)' });
+    s = Object.values(db().students).find((x) => x.classId === cls.id && x.nameKey === nameKey(name) && !x.removed);
+    if (!s) s = { id: store.id(), classId: cls.id, name, nameKey: nameKey(name), token: store.id(24), createdAt: now() };
   }
+  const pin = String(req.body.pin || '');
+  if (!/^\d{4}$/.test(pin)) return res.status(400).json({ error: 'Your PIN is 4 numbers' });
+
+  if (s.pin) {
+    const f = pinFails.get(s.id);
+    if (f && f.until > now()) {
+      const mins = Math.ceil((f.until - now()) / 60e3);
+      return res.status(429).json({ error: `Too many wrong PINs. Try again in ${mins} ${mins === 1 ? 'minute' : 'minutes'}, or ask your teacher to reset it` });
+    }
+    if (pinHash(pin, s.pin.salt) !== s.pin.hash) {
+      const n = (f && f.until <= now() ? 0 : (f ? f.n : 0)) + 1;
+      pinFails.set(s.id, { n, until: n >= 5 ? now() + 10 * 60e3 : 0 });
+      return res.status(401).json({ error: n >= 5 ? 'Too many wrong PINs. Wait 10 minutes or ask your teacher to reset it'
+        : 'That PIN is not right. If you have forgotten it, ask your teacher to reset it' });
+    }
+    pinFails.delete(s.id);
+  } else {
+    const salt = store.id(8);
+    s.pin = { salt, hash: pinHash(pin, salt) };
+  }
+  db().students[s.id] = s;
+  store.save();
   setCookie(res, 'hu_pupil', s.token, 365);
   broadcast(cls.id);
   res.json({ ok: true, name: s.name, className: cls.name });
@@ -451,7 +554,12 @@ function sendPdf(res, lesson, student) {
   const who = student ? student.name.replace(/[^\w-]+/g, '-') : 'class-record';
   res.set('Content-Type', 'application/pdf');
   res.set('Content-Disposition', `attachment; filename="${cls.name.replace(/[^\w-]+/g, '-')}-${d}-${who}.pdf"`);
-  lessonPdf(res, { className: cls.name, lesson, questions, student, mediaPath: store.mediaPath });
+  try {
+    lessonPdf(res, { className: cls.name, lesson, questions, student, mediaPath: store.mediaPath });
+  } catch (e) {
+    console.error('PDF failed:', e);
+    if (!res.headersSent) res.status(500).type('text/plain').send('The lesson notes could not be made. Ask your teacher to check the server log.');
+  }
 }
 
 // ---------- sockets ----------
