@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#FAFAF7">
+<title>Hands Up</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/pupil.css">
+</head>
+<body class="pupil">
+<header class="top">
+  <span class="brand">Hands Up</span>
+  <span id="who" class="who" hidden></span>
+</header>
+
+<main>
+  <!-- Join -->
+  <section id="join" class="screen narrow" hidden>
+    <!-- Step 1: class code -->
+    <form id="codeStep" class="stack" autocomplete="off">
+      <h1>Join your class</h1>
+      <p class="muted">Type the code on the board.</p>
+      <div class="field">
+        <label for="code">Class code</label>
+        <input id="code" class="input code-input" maxlength="5" autocapitalize="characters" spellcheck="false" inputmode="text" required>
+      </div>
+      <p id="codeError" class="error" role="alert"></p>
+      <button class="btn big" type="submit">Continue</button>
+    </form>
+
+    <!-- Step 2: pick your name -->
+    <div id="nameStep" class="stack" hidden>
+      <h1 id="nameTitle">Tap your name</h1>
+      <ul id="nameList" class="name-list"></ul>
+      <form id="newNameForm" class="stack" autocomplete="off" hidden>
+        <div class="field">
+          <label for="newName">Your name</label>
+          <input id="newName" class="input" maxlength="40" placeholder="First name and initial, e.g. Sam K">
+        </div>
+        <button class="btn" type="submit">Continue</button>
+      </form>
+      <p id="nameError" class="error" role="alert"></p>
+      <div class="step-links">
+        <button id="notListed" class="linkish" type="button">My name isn't on the list</button>
+        <button id="backToCode" class="linkish" type="button">Use a different code</button>
+      </div>
+    </div>
+
+    <!-- Step 3: PIN -->
+    <form id="pinStep" class="stack" autocomplete="off" hidden>
+      <h1 id="pinTitle">Enter your PIN</h1>
+      <p id="pinHelp" class="muted"></p>
+      <div class="field">
+        <label for="pin" id="pinLabel">PIN</label>
+        <input id="pin" class="input pin-input" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" required>
+      </div>
+      <div class="field" id="pin2Field" hidden>
+        <label for="pin2">Type it again</label>
+        <input id="pin2" class="input pin-input" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off">
+      </div>
+      <p id="pinError" class="error" role="alert"></p>
+      <button class="btn big" type="submit" id="pinBtn">Join class</button>
+      <button id="backToNames" class="linkish" type="button">That's not me</button>
+    </form>
+  </section>
+
+  <!-- Waiting -->
+  <section id="waiting" class="screen narrow" hidden>
+    <h1 id="waitTitle">You're in</h1>
+    <p id="waitText" class="muted">Your teacher's question will appear here.</p>
+    <div id="ended" class="ended" hidden>
+      <p>That's the end of the lesson. Your notes have your answers and the class answers your teacher highlighted.</p>
+      <a id="notesBtn" class="btn big" href="#" download>Download my lesson notes</a>
+    </div>
+    <div id="past" class="past" hidden>
+      <h2>Earlier lessons</h2>
+      <ul id="pastList"></ul>
+    </div>
+  </section>
+
+  <!-- Question -->
+  <section id="question" class="screen" hidden>
+    <div class="q-card">
+      <p id="qText" class="q-text"></p>
+      <img id="qImage" class="q-image" alt="Image for this question" hidden>
+    </div>
+
+    <div id="modeTabs" class="tabs" role="tablist" hidden>
+      <button type="button" role="tab" data-mode="type">Type</button>
+      <button type="button" role="tab" data-mode="draw">Write by hand</button>
+    </div>
+
+    <div id="typeArea" class="answer-area" hidden>
+      <label for="answerText" class="sr-only">Your answer</label>
+      <textarea id="answerText" class="lined" maxlength="2000" placeholder="Type your answer"></textarea>
+    </div>
+    <div id="drawArea" class="answer-area" hidden></div>
+    <div id="choiceArea" class="choices" hidden></div>
+
+    <div id="feedback" class="feedback" hidden>
+      <span class="feedback-label">Your teacher says</span>
+      <p id="feedbackText"></p>
+    </div>
+
+    <div class="send-row">
+      <p id="sendStatus" class="muted" role="status" aria-live="polite"></p>
+      <button id="sendBtn" class="btn big" type="button">Send answer</button>
+    </div>
+  </section>
+</main>
+
+<div id="pensDown" class="pens-down" hidden role="alertdialog" aria-labelledby="pensTitle">
+  <div>
+    <p id="pensTitle" class="pens-title">Pens down</p>
+    <p>Eyes on the board.</p>
+  </div>
+</div>
+
+<footer class="foot">
+  <button id="handBtn" class="hand-btn" type="button" aria-pressed="false" hidden>
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 00-4 0M14 10V4a2 2 0 00-4 0v2M10 10.5V6a2 2 0 00-4 0v8a8 8 0 008 8h2a6 6 0 006-6v-3a2 2 0 00-4 0"/></svg>
+    <span id="handLabel">I'm stuck</span>
+  </button>
+  <button id="leaveBtn" class="linkish" type="button" hidden>Not you? Join as someone else</button>
+</footer>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/draw.js"></script>
+<script src="/pupil.js"></script>
+</body>
+</html>

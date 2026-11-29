@@ -1,0 +1,761 @@
+(function () {
+  'use strict';
+  const app = document.getElementById('app');
+  const LETTERS = 'ABCDEF';
+  const MODES = [
+    { v: 'either', label: 'Type or write' },
+    { v: 'text', label: 'Typed' },
+    { v: 'draw', label: 'Handwritten' },
+    { v: 'choice', label: 'Multiple choice' },
+  ];
+  const PRESET_COMMENTS = ['Great explanation', 'Show your working', 'Check your units', 'Nearly. Look again at the last step', 'Come and see me'];
+  const RANGES = [
+    { v: 'today', label: 'Today' }, { v: '7', label: 'Last 7 days' }, { v: '30', label: 'Last 30 days' }, { v: 'all', label: 'All time' },
+  ];
+
+  // ---------- tiny DOM helper (always textContent, never innerHTML for data) ----------
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (k === 'value') el.value = v;
+      else if (k === 'checked' || k === 'disabled' || k === 'hidden' || k === 'selected') el[k] = !!v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : String(kid));
+    return el;
+  }
+  const svg = (d, size = 20) => {
+    const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('width', size); s.setAttribute('height', size);
+    s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2');
+    s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round'); s.setAttribute('aria-hidden', 'true');
+    for (const part of d.split('|')) { const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', part); s.append(p); }
+    return s;
+  };
+  const ICON = {
+    star: 'M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z',
+    board: 'M3 4h18v12H3z|M8 20h8|M12 16v4',
+    comment: 'M21 12a8 8 0 01-11.6 7.1L4 20l1-4.6A8 8 0 1121 12z',
+    hand: 'M18 11V6a2 2 0 00-4 0|M14 10V4a2 2 0 00-4 0v2|M10 10.5V6a2 2 0 00-4 0v8a8 8 0 008 8h2a6 6 0 006-6v-3a2 2 0 00-4 0',
+    back: 'M15 18l-6-6 6-6',
+    image: 'M3 5h18v14H3z|M3 16l5-5 4 4 3-3 6 6|M15.5 9.5h.01',
+  };
+  async function api(method, url, body) {
+    const r = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401 && url !== '/api/login') { route(); throw new Error(j.error || 'Sign in again'); }
+    if (!r.ok) throw new Error(j.error || 'Something went wrong');
+    return j;
+  }
+  function toast(text) {
+    const t = h('div', { class: 'toast', role: 'status', text });
+    document.body.append(t);
+    setTimeout(() => t.remove(), 3000);
+  }
+  const fmtDate = (ms) => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const fmtTime = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  function sinceFor(range) {
+    if (range === 'all') return 0;
+    if (range === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); }
+    return Date.now() - Number(range) * 86400e3;
+  }
+  // Shrink an image on the device before uploading (also turns iPad HEIC photos into JPEG).
+  function imageToDataUrl(file, max = 1600) {
+    return new Promise((res, rej) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+        const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        res(c.toDataURL('image/jpeg', 0.86));
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('That image could not be opened')); };
+      img.src = url;
+    });
+  }
+  async function uploadImage(file) {
+    const dataUrl = await imageToDataUrl(file);
+    return (await api('POST', '/api/upload', { dataUrl })).file;
+  }
+  const media = (f) => '/media/' + encodeURIComponent(f);
+
+  // ---------- routing ----------
+  let socket = null;
+  const S = { snap: null, classId: null, tab: 'lesson', selected: new Set(), sets: [], activeSetId: null, range: 'today' };
+
+  window.addEventListener('hashchange', route);
+  async function route() {
+    closePopover();
+    const auth = await fetch('/api/auth').then((r) => r.json()).catch(() => ({}));
+    if (!auth.authed) { disconnect(); return renderAuth(auth.setup); }
+    const parts = location.hash.replace(/^#\/?/, '').split('/');
+    if (parts[0] === 'class' && parts[1]) return openClass(parts[1]);
+    disconnect();
+    if (parts[0] === 'set' && parts[1]) return renderSetEditor(parts[1]);
+    if (parts[0] === 'settings') return renderSettings();
+    return renderHome();
+  }
+  function disconnect() { if (socket) { socket.disconnect(); socket = null; } S.classId = null; S.snap = null; }
+
+  // ---------- sign in ----------
+  function renderAuth(hasPassword) {
+    const err = h('p', { class: 'error', role: 'alert' });
+    const pw = h('input', { class: 'input', type: 'password', id: 'pw', autocomplete: hasPassword ? 'current-password' : 'new-password', required: true, minlength: hasPassword ? null : 8 });
+    const form = h('form', { class: 'auth-card', onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = '';
+      try { await api('POST', hasPassword ? '/api/login' : '/api/setup', { password: pw.value }); location.hash = '#/'; route(); }
+      catch (x) { err.textContent = x.message; }
+    } },
+      h('p', { class: 'brand' }, 'Hands Up'),
+      h('h1', { text: hasPassword ? 'Teacher sign in' : 'Set your teacher password' }),
+      h('p', { class: 'muted', text: hasPassword ? 'Pupils never need this. They join with a class code.'
+        : 'This keeps pupils out of the teacher screens. Use at least 8 characters.' }),
+      h('div', { class: 'field' }, h('label', { for: 'pw', text: 'Password' }), pw),
+      err,
+      h('button', { class: 'btn big', type: 'submit', text: hasPassword ? 'Sign in' : 'Save password and continue' }));
+    app.replaceChildren(h('main', { class: 'auth' }, form));
+    pw.focus();
+  }
+
+  function topbar(...right) {
+    return h('header', { class: 'tbar' },
+      h('a', { class: 'brand', href: '#/' }, 'Hands Up'),
+      h('div', { class: 'tbar-right' }, ...right));
+  }
+
+  // ---------- home: classes + question sets ----------
+  async function renderHome() {
+    const [classes, sets] = await Promise.all([api('GET', '/api/classes'), api('GET', '/api/sets')]);
+    const active = classes.filter((c) => !c.archived);
+    const archived = classes.filter((c) => c.archived);
+    const nameIn = h('input', { class: 'input', placeholder: 'e.g. 12B Physics', maxlength: 60, 'aria-label': 'New class name' });
+    const addForm = h('form', { class: 'inline-form', onsubmit: async (e) => {
+      e.preventDefault();
+      if (!nameIn.value.trim()) return nameIn.focus();
+      try { const c = await api('POST', '/api/classes', { name: nameIn.value }); location.hash = '#/class/' + c.id; }
+      catch (x) { toast(x.message); }
+    } }, nameIn, h('button', { class: 'btn', type: 'submit', text: 'Add class' }));
+
+    const classRow = (c) => h('li', { class: 'class-row' },
+      h('a', { class: 'class-link', href: '#/class/' + c.id },
+        h('span', { class: 'class-name', text: c.name }),
+        h('span', { class: 'muted small-print', text: `${c.pupils} ${c.pupils === 1 ? 'pupil' : 'pupils'}, ${c.lessons} ${c.lessons === 1 ? 'lesson' : 'lessons'}` })),
+      h('span', { class: 'code-chip', title: 'Join code', text: c.code }),
+      h('button', { class: 'btn quiet small', type: 'button', text: c.archived ? 'Restore' : 'Archive', onclick: async () => {
+        await api('PATCH', '/api/classes/' + c.id, { archived: !c.archived }); renderHome();
+      } }));
+
+    const newSet = async () => { const s = await api('POST', '/api/sets', { title: 'New question set', items: [] }); location.hash = '#/set/' + s.id; };
+
+    app.replaceChildren(
+      topbar(h('a', { class: 'btn quiet small', href: '#/settings', text: 'Settings and backup' }),
+        h('button', { class: 'btn quiet small', type: 'button', text: 'Sign out', onclick: async () => { await api('POST', '/api/logout'); route(); } })),
+      h('main', { class: 'home' },
+        h('section', { class: 'home-col' },
+          h('h1', { text: 'Your classes' }),
+          active.length ? h('ul', { class: 'class-list' }, active.map(classRow))
+            : h('p', { class: 'muted', text: 'Add your first class. Each class gets its own join code and leaderboard.' }),
+          addForm,
+          archived.length ? h('details', { class: 'archived' }, h('summary', { text: `Archived classes (${archived.length})` }), h('ul', { class: 'class-list' }, archived.map(classRow))) : null),
+        h('section', { class: 'home-col' },
+          h('h2', { text: 'Question sets' }),
+          h('p', { class: 'muted', text: 'Prepare questions before the lesson, or import them from a PowerPoint. Any class can use a set.' }),
+          sets.length ? h('ul', { class: 'set-list' }, sets.map((s) => h('li', null,
+            h('a', { href: '#/set/' + s.id, text: s.title }),
+            h('span', { class: 'muted small-print', text: `${s.items.length} ${s.items.length === 1 ? 'question' : 'questions'}` })))) : null,
+          h('button', { class: 'btn quiet', type: 'button', text: 'New question set', onclick: newSet }))));
+  }
+
+  // ---------- settings ----------
+  function renderSettings() {
+    const cur = h('input', { class: 'input', type: 'password', autocomplete: 'current-password' });
+    const nw = h('input', { class: 'input', type: 'password', autocomplete: 'new-password', minlength: 8 });
+    const msg = h('p', { role: 'status' });
+    const file = h('input', { type: 'file', accept: 'application/json,.json', class: 'input' });
+    const rmsg = h('p', { role: 'status' });
+    app.replaceChildren(topbar(h('a', { class: 'btn quiet small', href: '#/', text: 'Back to classes' })),
+      h('main', { class: 'narrow-page' },
+        h('h1', { text: 'Settings and backup' }),
+        h('section', { class: 'panel' },
+          h('h2', { text: 'Back up everything' }),
+          h('p', { class: 'muted', text: 'Downloads one file with every class, pupil, answer, drawing and star. Keep it somewhere safe, for example once a half term.' }),
+          h('a', { class: 'btn', href: '/api/backup', download: '', text: 'Download backup' })),
+        h('section', { class: 'panel' },
+          h('h2', { text: 'Restore from a backup' }),
+          h('p', { class: 'muted', text: 'Replaces what is here now with the backup. Your password stays the same.' }),
+          file, h('button', { class: 'btn quiet', type: 'button', text: 'Restore backup', onclick: async () => {
+            if (!file.files[0]) return (rmsg.textContent = 'Choose a backup file first');
+            if (!confirm('Replace everything here with this backup?')) return;
+            rmsg.textContent = 'Restoring…';
+            const r = await fetch('/api/restore', { method: 'POST', body: await file.files[0].text() });
+            const j = await r.json().catch(() => ({}));
+            rmsg.textContent = r.ok ? 'Restored.' : (j.error || 'Restore failed');
+          } }), rmsg),
+        h('section', { class: 'panel' },
+          h('h2', { text: 'Change password' }),
+          h('div', { class: 'field' }, h('label', { text: 'Current password' }), cur),
+          h('div', { class: 'field' }, h('label', { text: 'New password' }), nw),
+          h('button', { class: 'btn quiet', type: 'button', text: 'Change password', onclick: async () => {
+            try { await api('POST', '/api/password', { current: cur.value, password: nw.value }); msg.textContent = 'Password changed.'; cur.value = nw.value = ''; }
+            catch (x) { msg.textContent = x.message; }
+          } }), msg)));
+  }
+
+  // ---------- question set editor (+ PowerPoint import) ----------
+  async function renderSetEditor(id) {
+    const sets = await api('GET', '/api/sets');
+    const set = sets.find((s) => s.id === id);
+    if (!set) { location.hash = '#/'; return; }
+    let saveT = null;
+    const status = h('span', { class: 'muted small-print', role: 'status' });
+    const save = () => {
+      clearTimeout(saveT); status.textContent = 'Saving…';
+      saveT = setTimeout(async () => {
+        try {
+          const r = await api('PUT', '/api/sets/' + set.id, { title: set.title, items: set.items });
+          r.items.forEach((x, i) => { if (set.items[i]) set.items[i].id = x.id; });
+          status.textContent = 'Saved';
+        }
+        catch (x) { status.textContent = x.message; }
+      }, 500);
+    };
+    const title = h('input', { class: 'input title-input', value: set.title, maxlength: 100, 'aria-label': 'Set title',
+      oninput: () => { set.title = title.value; save(); } });
+    const list = h('ol', { class: 'item-list' });
+    const draw = () => list.replaceChildren(...set.items.map((it, i) => itemEditor(it, i)));
+
+    function itemEditor(it, i) {
+      const row = h('li', { class: 'item' });
+      const text = h('textarea', { class: 'input', rows: 2, maxlength: 1000, placeholder: 'Question text (leave blank to use the question on your slide)',
+        oninput: () => { it.text = text.value; save(); } });
+      text.value = it.text || '';
+      const mode = modeSelect(it.mode, (v) => { it.mode = v; if (v === 'choice' && (!it.options || it.options.length < 2)) it.options = ['', '']; save(); draw(); });
+      const tools = h('div', { class: 'item-tools' },
+        h('button', { class: 'btn quiet small', type: 'button', text: 'Up', disabled: i === 0, onclick: () => { set.items.splice(i - 1, 0, set.items.splice(i, 1)[0]); save(); draw(); } }),
+        h('button', { class: 'btn quiet small', type: 'button', text: 'Down', disabled: i === set.items.length - 1, onclick: () => { set.items.splice(i + 1, 0, set.items.splice(i, 1)[0]); save(); draw(); } }),
+        h('button', { class: 'btn danger small', type: 'button', text: 'Delete', onclick: () => { set.items.splice(i, 1); save(); draw(); } }));
+      row.append(h('div', { class: 'item-main' }, text,
+        h('div', { class: 'item-row' }, mode, imagePicker(it.image, (f) => { it.image = f; save(); draw(); })),
+        it.mode === 'choice' ? optionsEditor(it, save, draw) : null), tools);
+      return row;
+    }
+
+    const pptInput = h('input', { type: 'file', accept: '.pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation', hidden: true,
+      onchange: async () => { const f = pptInput.files[0]; pptInput.value = ''; if (f) importPptx(f, set, () => { save(); draw(); }); } });
+    const paste = () => {
+      const ta = h('textarea', { class: 'input', rows: 10, placeholder: 'One question per line' });
+      modal('Paste a list of questions', h('div', { class: 'stack' }, h('p', { class: 'muted', text: 'Each line becomes a question. You can change the answer type afterwards.' }), ta),
+        'Add questions', () => {
+          const lines = ta.value.split('\n').map((l) => l.trim()).filter(Boolean);
+          for (const l of lines) set.items.push({ text: l, mode: 'either', options: [], correct: null, image: null });
+          save(); draw(); return true;
+        });
+      ta.focus();
+    };
+    draw();
+    app.replaceChildren(topbar(status, h('a', { class: 'btn quiet small', href: '#/', text: 'Done' })),
+      h('main', { class: 'narrow-page wide' },
+        title,
+        h('div', { class: 'set-actions' },
+          h('button', { class: 'btn', type: 'button', text: 'Add a question', onclick: () => { set.items.push({ text: '', mode: 'either', options: [], correct: null, image: null }); save(); draw(); list.lastChild.querySelector('textarea').focus(); } }),
+          h('button', { class: 'btn quiet', type: 'button', text: 'Import from PowerPoint', onclick: () => pptInput.click() }),
+          h('button', { class: 'btn quiet', type: 'button', text: 'Paste a list', onclick: paste }),
+          h('button', { class: 'btn danger small push-right', type: 'button', text: 'Delete set', onclick: async () => {
+            if (!confirm(`Delete "${set.title}"? Lessons that used it keep their questions.`)) return;
+            await api('DELETE', '/api/sets/' + set.id); location.hash = '#/';
+          } }), pptInput),
+        list,
+        set.items.length ? null : h('p', { class: 'muted', text: 'No questions yet. Add one, paste a list, or import a PowerPoint.' })));
+  }
+
+  function modeSelect(value, onChange) {
+    const sel = h('select', { class: 'input mode-select', 'aria-label': 'Answer type', onchange: () => onChange(sel.value) },
+      MODES.map((m) => h('option', { value: m.v, selected: m.v === value, text: m.label })));
+    return sel;
+  }
+  function imagePicker(file, onChange) {
+    const input = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: async () => {
+      const f = input.files[0]; if (!f) return;
+      try { onChange(await uploadImage(f)); } catch (x) { toast(x.message); }
+    } });
+    if (file) {
+      return h('div', { class: 'img-pick' }, h('img', { src: media(file), alt: 'Question image' }),
+        h('button', { class: 'btn quiet small', type: 'button', text: 'Remove image', onclick: () => onChange(null) }));
+    }
+    return h('div', { class: 'img-pick' }, input,
+      h('button', { class: 'btn quiet small', type: 'button', onclick: () => input.click() }, svg(ICON.image, 18), 'Add image'));
+  }
+  function optionsEditor(it, save, redraw) {
+    if (!Array.isArray(it.options)) it.options = ['', ''];
+    const name = 'c' + Math.random().toString(36).slice(2);
+    const wrap = h('div', { class: 'options' },
+      it.options.map((o, k) => {
+        const inp = h('input', { class: 'input', value: o, maxlength: 200, placeholder: 'Option ' + LETTERS[k], oninput: () => { it.options[k] = inp.value; save(); } });
+        return h('div', { class: 'option-row' },
+          h('span', { class: 'letter', text: LETTERS[k] }), inp,
+          h('label', { class: 'correct-pick' }, h('input', { type: 'radio', name, checked: it.correct === k, onchange: () => { it.correct = k; save(); } }), 'Correct'),
+          it.options.length > 2 ? h('button', { class: 'btn quiet small', type: 'button', 'aria-label': 'Remove option ' + LETTERS[k], text: 'Remove', onclick: () => {
+            it.options.splice(k, 1); if (it.correct === k) it.correct = null; else if (it.correct > k) it.correct--; save(); redraw();
+          } }) : null);
+      }),
+      it.options.length < 6 ? h('button', { class: 'btn quiet small', type: 'button', text: 'Add option', onclick: () => { it.options.push(''); save(); redraw(); } }) : null);
+    return wrap;
+  }
+
+  async function importPptx(file, set, done) {
+    const busy = modal('Reading your PowerPoint…', h('p', { class: 'muted', text: file.name }));
+    let data;
+    try {
+      const r = await fetch('/api/import-pptx', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Could not read that PowerPoint');
+    } catch (x) { busy.close(); toast(x.message); return; }
+    busy.close();
+    const slides = data.slides.filter((s) => s.allText || s.image);
+    if (!slides.length) { toast('No slides with text or pictures were found'); return; }
+    const picks = slides.map((s) => ({ ...s, use: s.looksLikeQuestion, withImage: !!s.image && s.looksLikeQuestion }));
+    const rows = picks.map((p) => {
+      const ta = h('textarea', { class: 'input', rows: 2, oninput: () => { p.text = ta.value; } });
+      ta.value = p.text;
+      const optText = p.mode === 'choice' ? h('p', { class: 'muted small-print', text: 'Options found: ' + p.options.map((o, i) => LETTERS[i] + '. ' + o).join('   ') }) : null;
+      return h('li', { class: 'slide-pick' },
+        h('label', { class: 'slide-use' }, h('input', { type: 'checkbox', checked: p.use, onchange: (e) => { p.use = e.target.checked; } }), `Slide ${p.slide}`),
+        h('div', { class: 'slide-body' }, ta, optText,
+          h('div', { class: 'item-row' }, modeSelect(p.mode, (v) => { p.mode = v; }),
+            p.image ? h('label', { class: 'slide-img' }, h('input', { type: 'checkbox', checked: p.withImage, onchange: (e) => { p.withImage = e.target.checked; } }),
+              h('img', { src: media(p.image), alt: '' }), 'Use slide picture') : null)));
+    });
+    modal(`Choose questions from ${data.title || file.name}`,
+      h('div', { class: 'stack' },
+        h('p', { class: 'muted', text: 'Slides with a question mark are ticked for you. Edit the wording, pick the answer type, and untick anything you do not want.' }),
+        h('ol', { class: 'slide-list' }, rows)),
+      'Add ticked questions', () => {
+        const chosen = picks.filter((p) => p.use);
+        for (const p of chosen) {
+          set.items.push({ text: p.text, mode: p.mode, options: p.mode === 'choice' ? (p.options.length >= 2 ? p.options : ['', '']) : [],
+            correct: null, image: p.withImage ? p.image : null });
+        }
+        if (data.title && set.title === 'New question set') set.title = data.title;
+        toast(`Added ${chosen.length} ${chosen.length === 1 ? 'question' : 'questions'}`);
+        done();
+        return true;
+      }, true);
+  }
+
+  function modal(title, body, actionLabel, onAction, wide) {
+    const close = () => { wrap.remove(); document.removeEventListener('keydown', esc); };
+    const esc = (e) => { if (e.key === 'Escape') close(); };
+    const wrap = h('div', { class: 'modal-wrap', onclick: (e) => { if (e.target === wrap) close(); } },
+      h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+        h('h2', { text: title }), h('div', { class: 'modal-body' }, body),
+        actionLabel ? h('div', { class: 'modal-actions' },
+          h('button', { class: 'btn quiet', type: 'button', text: 'Cancel', onclick: close }),
+          h('button', { class: 'btn', type: 'button', text: actionLabel, onclick: () => { if (onAction()) close(); } })) : null));
+    document.body.append(wrap);
+    document.addEventListener('keydown', esc);
+    return { close };
+  }
+
+  // ---------- live class ----------
+  function openClass(id) {
+    if (S.classId !== id || !socket) {
+      disconnect();
+      S.classId = id; S.selected = new Set(); S.tab = 'lesson';
+      socket = io({ auth: { role: 'teacher' } });
+      socket.on('connect', () => socket.emit('watch', id, (r) => {
+        if (r.error) { toast(r.error); location.hash = '#/'; return; }
+        S.snap = r.snapshot; renderClass();
+      }));
+      socket.on('snapshot', (snap) => { if (snap && snap.class.id === S.classId) { S.snap = snap; refresh(); } });
+      socket.on('auth-required', () => route());
+      api('GET', '/api/sets').then((s) => { S.sets = s; if (S.snap) refreshComposerSets(); }).catch(() => {});
+    } else if (S.snap) renderClass();
+  }
+  const emit = (ev, data) => new Promise((res) => socket.emit(ev, data, (r) => { if (r && r.error) toast(r.error); res(r || {}); }));
+
+  let els = {};
+  function renderClass() {
+    const snap = S.snap;
+    els = {};
+    const tabs = [['lesson', 'Lesson'], ['leaderboard', 'Leaderboard'], ['pupils', 'Pupils'], ['history', 'Past lessons']];
+    els.onlineChip = h('span', { class: 'pill' });
+    els.tabPanel = h('div', { class: 'tab-panel' });
+    els.boardStatus = h('span', { class: 'board-status' });
+    app.replaceChildren(h('div', { class: 'live-head' },
+      h('header', { class: 'tbar live' },
+        h('a', { class: 'back', href: '#/', 'aria-label': 'Back to classes' }, svg(ICON.back), h('span', { text: 'Classes' })),
+        h('div', { class: 'tbar-class' },
+          h('h1', { text: snap.class.name }),
+          h('span', { class: 'code-chip big', title: 'Pupils join with this code', text: snap.class.code }),
+          els.onlineChip),
+        h('div', { class: 'tbar-right' }, els.boardStatus,
+          h('button', { class: 'btn quiet small', type: 'button', text: 'Open board window', title: 'For a second screen or projector', onclick: () =>
+            window.open('/board?class=' + encodeURIComponent(S.classId), 'hu-board-' + S.classId, 'width=1280,height=760') }),
+          h('button', { class: 'btn small', type: 'button', onclick: present }, svg(ICON.board, 18), 'Present'))),
+      h('nav', { class: 'tabs-bar', role: 'tablist' }, tabs.map(([k, label]) =>
+        h('button', { type: 'button', role: 'tab', 'aria-selected': String(S.tab === k), onclick: () => { S.tab = k; renderClass(); }, text: label })))),
+      els.tabPanel);
+    if (S.tab === 'lesson') buildLessonTab();
+    else if (S.tab === 'leaderboard') buildLeaderboardTab();
+    else if (S.tab === 'pupils') buildPupilsTab();
+    else buildHistoryTab();
+    refresh();
+  }
+
+  function refresh() {
+    const snap = S.snap;
+    if (!snap || !els.onlineChip) return;
+    const on = snap.students.filter((s) => s.online).length;
+    els.onlineChip.replaceChildren(h('span', { class: 'dot' + (on ? ' on' : '') }), `${on} of ${snap.students.length} online`);
+    const viewNames = { join: 'join screen', question: 'the question', results: 'the results', spotlight: 'highlighted answers', leaderboard: 'the leaderboard', blank: 'nothing' };
+    els.boardStatus.textContent = 'Board shows ' + viewNames[snap.board.view];
+    if (S.tab === 'lesson') refreshLesson();
+  }
+
+  // ----- lesson tab -----
+  const C = { text: '', mode: 'either', options: ['', '', '', ''], correct: null, image: null };
+  function buildLessonTab() {
+    // Composer (left)
+    const ta = h('textarea', { class: 'input', rows: 3, maxlength: 1000, placeholder: 'Type a question, or leave blank to use the one on your slide',
+      oninput: () => { C.text = ta.value; } });
+    ta.value = C.text;
+    const modeBar = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Answer type' });
+    const optWrap = h('div');
+    const imgWrap = h('div');
+    const drawComposer = () => {
+      modeBar.replaceChildren(...MODES.map((m) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(C.mode === m.v), text: m.label,
+        onclick: () => { C.mode = m.v; drawComposer(); } })));
+      optWrap.replaceChildren(C.mode === 'choice' ? optionsEditor(C, () => {}, drawComposer) : '');
+      imgWrap.replaceChildren(imagePicker(C.image, (f) => { C.image = f; drawComposer(); }));
+    };
+    drawComposer();
+    const ask = async () => {
+      const r = await emit('question:post', { text: C.text, mode: C.mode, options: C.options, correct: C.correct, image: C.image });
+      if (r.ok) { C.text = ''; C.image = null; C.options = ['', '', '', '']; C.correct = null; ta.value = ''; drawComposer(); S.selected.clear(); }
+    };
+    els.setSelect = h('select', { class: 'input', 'aria-label': 'Question set', onchange: () => { S.activeSetId = els.setSelect.value || null; refreshQueue(); } });
+    els.queue = h('ol', { class: 'queue' });
+    els.lessonTitle = h('input', { class: 'input', maxlength: 100, placeholder: 'Lesson title (optional), e.g. Circular motion',
+      onchange: () => emit('lesson:title', els.lessonTitle.value) });
+    els.pensBtn = h('button', { class: 'btn quiet', type: 'button', onclick: () => emit('pens', !S.snap.locked) });
+    els.helpSwitch = h('input', { type: 'checkbox', role: 'switch', onchange: () => emit('settings', { helpHand: els.helpSwitch.checked }) });
+    els.endBtn = h('button', { class: 'btn danger', type: 'button', text: 'End lesson', onclick: endLesson });
+
+    const left = h('aside', { class: 'side' },
+      h('section', { class: 'panel' },
+        h('h2', { text: 'Ask a question' }), ta,
+        h('div', { class: 'field' }, h('span', { class: 'label', text: 'Pupils answer by' }), modeBar),
+        optWrap, imgWrap,
+        h('button', { class: 'btn big full', type: 'button', text: 'Ask the class', onclick: ask })),
+      h('section', { class: 'panel' },
+        h('h2', { text: 'Prepared questions' }), els.setSelect, els.queue),
+      h('section', { class: 'panel' },
+        h('h2', { text: 'Lesson' }), els.lessonTitle,
+        els.pensBtn,
+        h('label', { class: 'switch-row' }, els.helpSwitch, h('span', null, h('strong', { text: '"I\'m stuck" hand' }), h('br'),
+          h('span', { class: 'muted small-print', text: 'Pupils can privately raise a hand. Only you see it.' }))),
+        els.endBtn));
+    // Main (right)
+    els.qHead = h('div', { class: 'q-head' });
+    els.hands = h('div', { class: 'hands' });
+    els.boardBar = h('div', { class: 'board-bar' });
+    els.grid = h('div', { class: 'answer-grid' });
+    els.waiting = h('div', { class: 'waiting-for' });
+    const main = h('section', { class: 'live-main' }, els.hands, els.qHead, els.boardBar, els.grid, els.waiting);
+    els.tabPanel.replaceChildren(h('div', { class: 'lesson-layout' }, left, main));
+    refreshComposerSets();
+  }
+
+  function refreshComposerSets() {
+    if (!els.setSelect) return;
+    if (!S.activeSetId && S.sets[0]) S.activeSetId = null;
+    els.setSelect.replaceChildren(h('option', { value: '', text: S.sets.length ? 'Choose a question set' : 'No question sets yet' }),
+      ...S.sets.map((s) => h('option', { value: s.id, selected: s.id === S.activeSetId, text: `${s.title} (${s.items.length})` })));
+    refreshQueue();
+  }
+  function refreshQueue() {
+    if (!els.queue) return;
+    const set = S.sets.find((s) => s.id === S.activeSetId);
+    if (!set) { els.queue.replaceChildren(h('li', { class: 'queue-empty muted small-print' }, 'Pick a set to ask its questions one by one. ', h('a', { href: '#/', text: 'Make sets on the classes page.' }))); return; }
+    const asked = new Set(S.snap ? S.snap.askedItemIds : []);
+    els.queue.replaceChildren(...set.items.map((it, i) => h('li', { class: asked.has(it.id) ? 'asked' : '' },
+      h('span', { class: 'q-num', text: String(i + 1) }),
+      h('span', { class: 'q-preview', text: (it.text || 'Question on your slide') + (it.image ? ' (with image)' : '') }),
+      h('button', { class: 'btn small' + (asked.has(it.id) ? ' quiet' : ''), type: 'button', text: asked.has(it.id) ? 'Ask again' : 'Ask',
+        onclick: async () => { const r = await emit('question:post', { ...it, sourceItemId: it.id }); if (r.ok) S.selected.clear(); } }))));
+  }
+
+  async function endLesson() {
+    if (!S.snap.lesson || S.snap.lesson.endedAt) return toast('No lesson is running');
+    if (!confirm('End the lesson? Pupils will be able to download their lesson notes.')) return;
+    const r = await emit('lesson:end');
+    if (r.ok) toast('Lesson ended. Pupils can now download their notes');
+  }
+
+  function refreshLesson() {
+    const snap = S.snap;
+    const q = snap.question;
+    const lessonLive = snap.lesson && !snap.lesson.endedAt;
+    if (document.activeElement !== els.lessonTitle) els.lessonTitle.value = (lessonLive && snap.lesson.title) || '';
+    els.lessonTitle.disabled = !lessonLive;
+    els.pensBtn.textContent = snap.locked ? 'Pens up (unlock iPads)' : 'Pens down (lock iPads)';
+    els.pensBtn.className = snap.locked ? 'btn' : 'btn quiet';
+    els.pensBtn.disabled = !lessonLive;
+    els.helpSwitch.checked = !!snap.settings.helpHand;
+    els.endBtn.disabled = !lessonLive;
+    refreshQueue();
+
+    // Raised hands
+    const hands = Object.entries(snap.hands || {}).sort((a, b) => a[1] - b[1]);
+    els.hands.hidden = !hands.length;
+    els.hands.replaceChildren(...[
+      h('span', { class: 'hands-label' }, svg(ICON.hand, 18), `${hands.length} stuck`),
+      ...hands.map(([sid]) => {
+        const st = snap.students.find((s) => s.id === sid);
+        return h('button', { class: 'hand-chip', type: 'button', title: 'Lower hand', onclick: () => emit('hand:lower', sid) },
+          st ? st.name : 'Pupil', h('span', { class: 'x', 'aria-hidden': 'true', text: '×' }));
+      }),
+      hands.length > 1 ? h('button', { class: 'btn quiet small', type: 'button', text: 'Lower all', onclick: () => emit('hand:lower', '*') }) : null,
+    ].filter(Boolean));
+
+    if (!q) {
+      els.qHead.replaceChildren(h('div', { class: 'empty' },
+        h('h2', { text: lessonLive ? 'Ask your next question' : 'Ready when you are' }),
+        h('p', { class: 'muted', text: snap.lesson && snap.lesson.endedAt
+          ? 'The last lesson has ended and pupils can download their notes. Asking a question starts a new lesson.'
+          : 'Pupils join at this website with the code ' + snap.class.code + '. Ask a question on the left and their answers appear here.' })));
+      els.boardBar.replaceChildren(); els.grid.replaceChildren(); els.waiting.replaceChildren();
+      return;
+    }
+
+    // Question header
+    const answeredIds = new Set(snap.answers.map((a) => a.studentId));
+    const modeLabel = MODES.find((m) => m.v === q.mode).label;
+    const headActions = h('div', { class: 'q-actions' },
+      h('button', { class: 'btn quiet small', type: 'button', text: q.closed ? 'Reopen answers' : 'Close answers', onclick: () => emit('question:close', !q.closed) }),
+      h('button', { class: 'btn quiet small', type: 'button', text: 'Show question on board', onclick: () => emit('board:set', { view: 'question' }) }));
+    els.qHead.replaceChildren(h('div', { class: 'q-card-t' },
+      h('div', { class: 'q-meta' },
+        h('span', { class: 'pill', text: modeLabel }),
+        h('span', { class: 'pill', text: `${answeredIds.size} of ${snap.students.length} answered` }),
+        q.closed ? h('span', { class: 'pill closed', text: 'Answers closed' }) : null),
+      h('p', { class: 'q-text-t' + (q.text ? '' : ' muted'), text: q.text || 'Question on your slide' }),
+      q.image ? h('img', { class: 'q-thumb', src: media(q.image), alt: 'Question image' }) : null,
+      headActions));
+
+    els.grid.className = q.mode === 'choice' ? 'mc-area' : 'answer-grid';
+    // Multiple choice: tally + reveal
+    if (q.mode === 'choice') {
+      const total = snap.tally.reduce((a, b) => a + b, 0) || 1;
+      const bars = h('div', { class: 'tally' }, q.options.map((o, i) => h('div', { class: 'tally-row' + (q.correct === i ? ' correct' : '') },
+        h('button', { class: 'letter-btn', type: 'button', title: 'Mark as the correct answer', 'aria-label': `Mark ${LETTERS[i]} as correct`, 'aria-pressed': String(q.correct === i),
+          text: LETTERS[i], onclick: () => emit('choice:correct', i) }),
+        h('span', { class: 'tally-label', text: o }),
+        h('span', { class: 'tally-bar' }, h('span', { style: `width:${(snap.tally[i] / total) * 100}%` })),
+        h('span', { class: 'tally-n', text: String(snap.tally[i]) }))));
+      els.boardBar.replaceChildren(h('div', { class: 'mc-actions' },
+        h('p', { class: 'muted small-print', text: q.correct == null ? 'Tap a letter to mark the correct answer.' : `Correct answer: ${LETTERS[q.correct]}` }),
+        h('button', { class: 'btn quiet small', type: 'button', text: 'Show results on board', onclick: () => emit('board:set', { view: 'results' }) }),
+        h('button', { class: 'btn small', type: 'button', text: q.revealed ? 'Hide answer' : 'Reveal answer', disabled: q.correct == null,
+          onclick: () => emit('choice:reveal', !q.revealed) })));
+      const byOpt = q.options.map((_, i) => snap.answers.filter((a) => a.choice === i).map((a) => a.name));
+      els.grid.replaceChildren(bars, h('details', { class: 'who-chose' }, h('summary', { text: 'Who chose what' }),
+        h('ul', null, byOpt.map((names, i) => h('li', null, h('strong', { text: LETTERS[i] + ': ' }), names.join(', ') || 'Nobody')))));
+    } else {
+      // Board controls for written answers
+      S.selected = new Set([...S.selected].filter((id) => snap.answers.some((a) => a.id === id)));
+      const namesSwitch = h('input', { type: 'checkbox', role: 'switch', checked: !!snap.board.showNames, onchange: (e) => emit('board:set', { showNames: e.target.checked }) });
+      els.boardBar.replaceChildren(
+        h('button', { class: 'btn', type: 'button', disabled: !S.selected.size, text: S.selected.size ? `Show ${S.selected.size} on board` : 'Pick answers to show on board',
+          onclick: () => emit('board:set', { view: 'spotlight', answerIds: [...S.selected] }) }),
+        S.selected.size ? h('button', { class: 'btn quiet small', type: 'button', text: 'Clear picks', onclick: () => { S.selected.clear(); refresh(); } }) : null,
+        h('label', { class: 'switch-row inline' }, namesSwitch, 'Show names on board'));
+      els.grid.replaceChildren(...(snap.answers.length ? snap.answers.map(answerCard)
+        : [h('p', { class: 'muted empty-grid', text: 'Answers appear here as pupils send them.' })]));
+    }
+
+    // Not answered yet
+    const missing = snap.students.filter((s) => !answeredIds.has(s.id));
+    els.waiting.replaceChildren(missing.length ? h('div', null,
+      h('h3', { text: `Still to answer (${missing.length})` }),
+      h('ul', { class: 'chips' }, missing.map((s) => h('li', { class: 'chip' + (s.online ? '' : ' offline'), title: s.online ? 'Online' : 'Not connected' },
+        h('span', { class: 'dot' + (s.online ? ' on' : '') }), s.name)))) : '');
+  }
+
+  function answerCard(a) {
+    const picked = S.selected.has(a.id);
+    const body = h('div', { class: 'a-body' },
+      a.text ? h('p', { class: 'a-text', text: a.text }) : null,
+      a.drawing ? h('img', { class: 'a-img', src: media(a.drawing) + '?v=' + a.submittedAt, alt: `${a.name}'s handwritten answer`, loading: 'lazy',
+        onclick: () => zoom(a) }) : null);
+    return h('article', { class: 'a-card' + (a.starred ? ' starred' : '') + (picked ? ' picked' : '') },
+      h('header', null,
+        h('span', { class: 'a-name' + (a.starred ? ' hl' : ''), text: a.name }),
+        h('span', { class: 'muted small-print', text: fmtTime(a.submittedAt) + (a.edits ? ', edited' : '') })),
+      body,
+      a.feedback ? h('p', { class: 'a-feedback', text: a.feedback }) : null,
+      h('footer', null,
+        h('button', { class: 'icon-btn star', type: 'button', 'aria-pressed': String(a.starred), title: a.starred ? 'Remove star' : 'Star this answer (1 point)',
+          onclick: () => emit('answer:star', { answerId: a.id, starred: !a.starred }) }, svg(ICON.star), a.starred ? 'Starred' : 'Star'),
+        h('button', { class: 'icon-btn', type: 'button', 'aria-pressed': String(picked), title: 'Pick for the board',
+          onclick: () => { picked ? S.selected.delete(a.id) : S.selected.add(a.id); refresh(); } }, svg(ICON.board), picked ? 'Picked' : 'Pick'),
+        h('button', { class: 'icon-btn', type: 'button', title: 'Private comment to this pupil', onclick: (e) => feedbackPopover(e.currentTarget, a) },
+          svg(ICON.comment), a.feedback ? 'Edit comment' : 'Comment')));
+  }
+
+  function zoom(a) {
+    modal(a.name, h('img', { class: 'zoom-img', src: media(a.drawing) + '?v=' + a.submittedAt, alt: `${a.name}'s handwritten answer` }), null, null, true);
+  }
+
+  let pop = null;
+  function closePopover() { if (pop) { pop.remove(); pop = null; } }
+  function feedbackPopover(anchor, a) {
+    closePopover();
+    const input = h('textarea', { class: 'input', rows: 2, maxlength: 300, placeholder: 'Write a comment' });
+    input.value = a.feedback || '';
+    const send = async (text) => { const r = await emit('answer:feedback', { answerId: a.id, text }); if (r.ok) { closePopover(); toast(text ? `Comment sent to ${a.name}` : 'Comment removed'); } };
+    pop = h('div', { class: 'popover', role: 'dialog', 'aria-label': `Comment for ${a.name}` },
+      h('p', { class: 'small-print muted', text: `Only ${a.name} sees this. It also goes in their lesson notes.` }),
+      h('div', { class: 'presets' }, PRESET_COMMENTS.map((c) => h('button', { class: 'btn quiet small', type: 'button', text: c, onclick: () => send(c) }))),
+      input,
+      h('div', { class: 'modal-actions' },
+        a.feedback ? h('button', { class: 'btn danger small', type: 'button', text: 'Remove', onclick: () => send('') }) : null,
+        h('button', { class: 'btn quiet small', type: 'button', text: 'Cancel', onclick: closePopover }),
+        h('button', { class: 'btn small', type: 'button', text: 'Send comment', onclick: () => send(input.value.trim()) })));
+    document.body.append(pop);
+    const r = anchor.getBoundingClientRect();
+    const w = Math.min(360, window.innerWidth - 24);
+    pop.style.width = w + 'px';
+    pop.style.left = Math.max(12, Math.min(window.innerWidth - w - 12, r.left)) + 'px';
+    const top = r.bottom + 8 + window.scrollY;
+    pop.style.top = top + 'px';
+    input.focus();
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closePopover(); closePresent(); } });
+  document.addEventListener('pointerdown', (e) => { if (pop && !pop.contains(e.target) && !e.target.closest('.icon-btn')) closePopover(); });
+
+  // ----- leaderboard tab -----
+  async function buildLeaderboardTab() {
+    const table = h('div', { class: 'lb' });
+    const draw = async () => {
+      const r = await emit('leaderboard', sinceFor(S.range));
+      const rows = (r.rows || []);
+      const max = Math.max(1, ...rows.map((x) => x.stars));
+      table.replaceChildren(rows.length ? h('table', null,
+        h('thead', null, h('tr', null, h('th', { text: 'Rank' }), h('th', { text: 'Pupil' }), h('th', { text: 'Stars' }), h('th', { text: 'Answers' }))),
+        h('tbody', null, rows.map((x, i) => {
+          const rank = i > 0 && rows[i - 1].stars === x.stars && x.stars > 0 ? '=' : String(i + 1);
+          return h('tr', null, h('td', { class: 'rank', text: x.stars ? rank : '' }), h('td', { text: x.name }),
+            h('td', { class: 'stars-cell' }, h('span', { class: 'star-bar', style: `width:${(x.stars / max) * 100}%` }), h('span', { text: String(x.stars) })),
+            h('td', { class: 'muted', text: String(x.answers) }));
+        }))) : h('p', { class: 'muted', text: 'No pupils yet.' }));
+    };
+    const rangeBar = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Time range' });
+    const drawRange = () => rangeBar.replaceChildren(...RANGES.map((r) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(S.range === r.v), text: r.label,
+      onclick: () => { S.range = r.v; drawRange(); draw(); } })));
+    drawRange();
+    els.tabPanel.replaceChildren(h('div', { class: 'narrow-page wide' },
+      h('div', { class: 'row-between' }, h('div', null, h('h2', { text: 'Leaderboard' }),
+        h('p', { class: 'muted', text: 'One star each time you highlight an answer. Only you can see this until you put it on the board.' })),
+        h('button', { class: 'btn', type: 'button', text: 'Show on board', onclick: () => emit('board:set', { view: 'leaderboard', range: S.range, since: sinceFor(S.range) }) })),
+      rangeBar, table));
+    draw();
+  }
+
+  // ----- pupils tab -----
+  async function buildPupilsTab() {
+    const rows = await api('GET', `/api/classes/${S.classId}/pupils`);
+    const codeBtn = h('button', { class: 'btn quiet small', type: 'button', text: 'Make a new join code', onclick: async () => {
+      if (!confirm('Make a new join code? The old code stops working. Pupils already joined stay joined.')) return;
+      await api('PATCH', '/api/classes/' + S.classId, { newCode: true }); toast('New code made');
+    } });
+    const renameClass = h('button', { class: 'btn quiet small', type: 'button', text: 'Rename class', onclick: async () => {
+      const n = prompt('Class name', S.snap.class.name); if (!n) return;
+      await api('PATCH', '/api/classes/' + S.classId, { name: n }); renderClass();
+    } });
+    const namesBox = h('textarea', { class: 'input', rows: 5, placeholder: 'One name per line, for example\nAmara O\nBen T\nChloe W' });
+    const addNames = h('details', { class: 'panel add-names', open: rows.length === 0 },
+      h('summary', null, h('strong', { text: 'Add pupils to the list' })),
+      h('p', { class: 'muted small-print', text: 'Pupils tap their name when they join, then choose a 4-digit PIN the first time. Paste names from your register, one per line. Names already on the list are skipped.' }),
+      namesBox,
+      h('button', { class: 'btn', type: 'button', text: 'Add to list', onclick: async () => {
+        const r = await api('POST', `/api/classes/${S.classId}/pupils`, { names: namesBox.value });
+        toast(`Added ${r.added} ${r.added === 1 ? 'pupil' : 'pupils'}${r.skipped ? `, ${r.skipped} already on the list` : ''}`);
+        buildPupilsTab();
+      } }));
+    const sorted = rows.sort((a, b) => a.name.localeCompare(b.name));
+    const mergeSelect = (p) => {
+      const sel = h('select', { class: 'input merge-select', 'aria-label': `Merge ${p.name} into another pupil`, onchange: async () => {
+        const into = sorted.find((x) => x.id === sel.value);
+        if (!into) return;
+        if (!confirm(`Merge ${p.name} into ${into.name}? ${p.name}'s answers and stars move to ${into.name}, and "${p.name}" disappears from the list.`)) { sel.value = ''; return; }
+        await api('POST', `/api/pupils/${p.id}/merge`, { intoId: into.id });
+        toast(`${p.name} merged into ${into.name}`); buildPupilsTab();
+      } }, h('option', { value: '', text: 'Merge into…' }), sorted.filter((x) => x.id !== p.id).map((x) => h('option', { value: x.id, text: x.name })));
+      return sel;
+    };
+    els.tabPanel.replaceChildren(h('div', { class: 'narrow-page wide' },
+      h('div', { class: 'row-between' }, h('h2', { text: `Pupils (${rows.length})` }), h('div', { class: 'btn-row' }, renameClass, codeBtn)),
+      addNames,
+      rows.length ? h('table', { class: 'pupil-table' },
+        h('thead', null, h('tr', null, h('th', { text: 'Name' }), h('th', { text: 'PIN' }), h('th', { text: 'Stars' }), h('th', { text: 'Answers' }), h('th', { text: '' }))),
+        h('tbody', null, sorted.map((p) => h('tr', null,
+          h('td', null, h('span', { class: 'dot' + (p.online ? ' on' : '') }), ' ', p.name),
+          h('td', { class: p.hasPin ? '' : 'muted', text: p.hasPin ? 'Set' : 'Not yet' }),
+          h('td', { text: String(p.stars) }), h('td', { text: String(p.answers) }),
+          h('td', { class: 'actions' },
+            p.hasPin ? h('button', { class: 'btn quiet small', type: 'button', text: 'Reset PIN', onclick: async () => {
+              if (!confirm(`Reset ${p.name}'s PIN? They will be signed out and choose a new PIN next time they join.`)) return;
+              await api('POST', `/api/pupils/${p.id}/reset-pin`); toast(`${p.name}'s PIN reset`); buildPupilsTab();
+            } }) : null,
+            sorted.length > 1 ? mergeSelect(p) : null,
+            h('button', { class: 'btn quiet small', type: 'button', text: 'Rename', onclick: async () => {
+              const n = prompt('Pupil name', p.name); if (!n) return;
+              await api('PATCH', '/api/pupils/' + p.id, { name: n }); buildPupilsTab();
+            } }),
+            h('button', { class: 'btn danger small', type: 'button', text: 'Remove and delete data', onclick: async () => {
+              if (!confirm(`Remove ${p.name} and permanently delete their ${p.answers} answers, drawings and ${p.stars} stars? This cannot be undone.`)) return;
+              await api('DELETE', '/api/pupils/' + p.id); toast(`${p.name} removed and their data deleted`); buildPupilsTab();
+            } })))))) : h('p', { class: 'muted', text: 'No pupils yet. Add their names above, or pupils can type their name when they join with the code ' + S.snap.class.code + '.' })));
+  }
+
+  // ----- past lessons tab -----
+  async function buildHistoryTab() {
+    const rows = await api('GET', `/api/classes/${S.classId}/lessons`);
+    els.tabPanel.replaceChildren(h('div', { class: 'narrow-page wide' },
+      h('h2', { text: 'Past lessons' }),
+      h('p', { class: 'muted', text: 'Each record has every pupil’s answers with stars and comments. Pupils download their own notes from their iPad.' }),
+      rows.length ? h('ul', { class: 'history' }, rows.map((l) => h('li', null,
+        h('div', null, h('strong', { text: l.title || fmtDate(l.startedAt) }),
+          h('div', { class: 'muted small-print', text: `${l.title ? fmtDate(l.startedAt) + '. ' : ''}${l.questions} questions, ${l.answers} answers, ${l.stars} stars${l.endedAt ? '' : '. Still running'}` })),
+        h('a', { class: 'btn quiet small', href: `/api/lessons/${l.id}/record.pdf`, download: '', text: 'Download class record' })))) :
+        h('p', { class: 'muted', text: 'No lessons yet.' })));
+  }
+
+  // ----- present (board in this window) -----
+  function present() {
+    const p = document.getElementById('present');
+    document.getElementById('presentFrame').src = '/board?class=' + encodeURIComponent(S.classId);
+    p.hidden = false;
+    if (p.requestFullscreen) p.requestFullscreen().catch(() => {});
+  }
+  function closePresent() {
+    const p = document.getElementById('present');
+    if (p.hidden) return;
+    p.hidden = true;
+    document.getElementById('presentFrame').src = 'about:blank';
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  }
+  document.getElementById('presentClose').addEventListener('click', closePresent);
+  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) closePresent(); });
+
+  route();
+})();

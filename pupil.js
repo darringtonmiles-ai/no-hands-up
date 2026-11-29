@@ -1,0 +1,371 @@
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const LETTERS = 'ABCDEF';
+  let socket = null;
+  let state = null;
+  let qid = null;          // question currently rendered
+  let pad = null;
+  let tab = 'type';
+  let sentOnce = false;
+  let lastStarred = false;
+  let lastFeedback = '';
+  let saveTimer = null;
+
+  // ---------- screens ----------
+  function show(id) {
+    for (const s of ['join', 'waiting', 'question']) $(s).hidden = s !== id;
+  }
+  function toast(text, kind) {
+    const t = document.createElement('div');
+    t.className = 'toast' + (kind ? ' ' + kind : '');
+    t.setAttribute('role', 'status');
+    t.textContent = text;
+    document.body.append(t);
+    setTimeout(() => t.remove(), 3500);
+  }
+  const fmtDate = (ms) => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+  const fmtTime = (ms) => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+
+  // ---------- join ----------
+  async function start() {
+    const params = new URLSearchParams(location.search);
+    if (params.get('code')) $('code').value = params.get('code').toUpperCase().slice(0, 5);
+    const me = await fetch('/api/me').then((r) => r.json()).catch(() => ({}));
+    if (me.joined) connect(); else showJoin();
+  }
+
+  // Join flow: code -> tap your name -> PIN (choose one the first time)
+  const J = { code: '', pupils: [], pick: null };
+  const post = async (url, body) => {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Something went wrong. Try again');
+    return j;
+  };
+  function joinStep(step) {
+    $('codeStep').hidden = step !== 'code';
+    $('nameStep').hidden = step !== 'name';
+    $('pinStep').hidden = step !== 'pin';
+    for (const id of ['codeError', 'nameError', 'pinError']) $(id).textContent = '';
+  }
+  function showJoin(message) {
+    if (socket) { socket.disconnect(); socket = null; }
+    $('who').hidden = true; $('leaveBtn').hidden = true; $('handBtn').hidden = true; $('pensDown').hidden = true;
+    show('join');
+    joinStep('code');
+    $('codeError').textContent = message || '';
+    $('code').focus();
+  }
+  $('code').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+  $('codeStep').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const j = await post('/api/class-lookup', { code: $('code').value });
+      J.code = $('code').value; J.pupils = j.pupils;
+      showNames(j.className);
+    } catch (x) { $('codeError').textContent = x.message.includes('fetch') ? 'No connection. Check the Wi-Fi and try again' : x.message; }
+  });
+  function showNames(className) {
+    joinStep('name');
+    $('nameTitle').textContent = J.pupils.length ? `${className}: tap your name` : `${className}: type your name`;
+    const ul = $('nameList');
+    ul.textContent = '';
+    for (const p of J.pupils) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'name-btn'; b.textContent = p.name;
+      b.onclick = () => showPin({ studentId: p.id, name: p.name, hasPin: p.hasPin });
+      const li = document.createElement('li'); li.append(b); ul.append(li);
+    }
+    ul.hidden = !J.pupils.length;
+    $('newNameForm').hidden = !!J.pupils.length;
+    $('notListed').hidden = !J.pupils.length;
+    if (!J.pupils.length) $('newName').focus();
+  }
+  $('notListed').addEventListener('click', () => { $('newNameForm').hidden = false; $('notListed').hidden = true; $('newName').focus(); });
+  $('backToCode').addEventListener('click', () => { joinStep('code'); $('code').focus(); });
+  $('newNameForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = $('newName').value.trim();
+    if (name.length < 2) { $('nameError').textContent = 'Type your name (at least 2 letters)'; return; }
+    const existing = J.pupils.find((p) => p.name.toLowerCase().replace(/\s+/g, ' ') === name.toLowerCase().replace(/\s+/g, ' '));
+    showPin(existing ? { studentId: existing.id, name: existing.name, hasPin: existing.hasPin } : { name, hasPin: false });
+  });
+  function showPin(pick) {
+    J.pick = pick;
+    joinStep('pin');
+    const first = pick.name.split(' ')[0];
+    $('pinTitle').textContent = pick.hasPin ? `Hi ${first}, enter your PIN` : `Hi ${first}, choose a PIN`;
+    $('pinHelp').textContent = pick.hasPin ? '' : 'Pick 4 numbers you will remember. Your name only opens with this PIN, so nobody else can answer as you.';
+    $('pinHelp').hidden = !!pick.hasPin;
+    $('pinLabel').textContent = pick.hasPin ? 'Your 4-digit PIN' : 'New 4-digit PIN';
+    $('pin2Field').hidden = !!pick.hasPin;
+    $('pin').value = ''; $('pin2').value = '';
+    $('pin').focus();
+  }
+  for (const id of ['pin', 'pin2']) $(id).addEventListener('input', (e) => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 4); });
+  $('backToNames').addEventListener('click', () => joinStep('name'));
+  $('pinStep').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pin = $('pin').value;
+    if (!/^\d{4}$/.test(pin)) { $('pinError').textContent = 'Your PIN is 4 numbers'; return; }
+    if (!J.pick.hasPin && pin !== $('pin2').value) { $('pinError').textContent = 'The two PINs are different. Type them again'; $('pin2').value = ''; $('pin2').focus(); return; }
+    $('pinBtn').disabled = true;
+    try {
+      const body = { code: J.code, pin };
+      if (J.pick.studentId) body.studentId = J.pick.studentId; else body.name = J.pick.name;
+      await post('/api/join', body);
+      connect();
+    } catch (x) {
+      $('pinError').textContent = x.message.includes('fetch') ? 'No connection. Check the Wi-Fi and try again' : x.message;
+      $('pin').value = ''; $('pin').focus();
+    } finally { $('pinBtn').disabled = false; }
+  });
+  $('leaveBtn').addEventListener('click', async () => {
+    if (!confirm('Leave this class on this iPad? You can join again with the code.')) return;
+    await fetch('/api/leave', { method: 'POST' });
+    showJoin();
+  });
+
+  // ---------- live connection ----------
+  function connect() {
+    if (socket) socket.disconnect();
+    socket = io({ auth: { role: 'pupil' } });
+    socket.on('state', render);
+    socket.on('auth-required', () => showJoin());
+    socket.on('removed', () => showJoin('Your teacher removed you from this class.'));
+    socket.on('signedOut', () => showJoin('Your teacher has signed you out. Join again with the code.'));
+    socket.on('lessonEnded', () => toast('The lesson has finished. Your notes are ready'));
+    socket.on('disconnect', () => { $('sendStatus').textContent = 'Reconnecting…'; });
+    socket.on('connect', () => { if (state) $('sendStatus').textContent = ''; });
+  }
+
+  function render(s) {
+    state = s;
+    $('who').hidden = false;
+    $('who').textContent = `${s.student.name}, ${s.class.name}`;
+    $('leaveBtn').hidden = false;
+
+    // Pens down
+    $('pensDown').hidden = !s.locked;
+    if (s.locked && document.activeElement) document.activeElement.blur();
+
+    // Private help hand
+    $('handBtn').hidden = !s.helpHand;
+    $('handBtn').setAttribute('aria-pressed', String(!!s.handUp));
+    $('handLabel').textContent = s.handUp ? 'Hand up. Tap to lower' : "I'm stuck";
+
+    if (!s.question) {
+      qid = null; pad = null;
+      renderWaiting(s);
+      return;
+    }
+    if (s.question.id !== qid) buildQuestion(s.question, s.myAnswer);
+    updateQuestion(s.question, s.myAnswer);
+  }
+
+  $('handBtn').addEventListener('click', () => {
+    if (!socket || !state) return;
+    socket.emit('hand', !state.handUp, (r) => { if (r && r.error) toast(r.error); });
+  });
+
+  // ---------- waiting / lesson ended ----------
+  function renderWaiting(s) {
+    show('waiting');
+    const ended = s.lesson && s.lesson.ended;
+    $('waitTitle').textContent = ended ? 'Lesson finished' : `You're in, ${s.student.name.split(' ')[0]}`;
+    $('waitText').textContent = ended ? '' : 'Your teacher’s question will appear here.';
+    $('waitText').hidden = !!ended;
+    $('ended').hidden = !ended;
+    if (ended) $('notesBtn').href = `/api/me/lessons/${encodeURIComponent(s.lesson.id)}/notes.pdf`;
+    const key = (s.lesson ? s.lesson.id + ended : 'none');
+    if (key !== pastKey) { pastKey = key; loadPast(ended ? s.lesson.id : null); }
+  }
+  let pastKey = null;
+  async function loadPast(skipId) {
+    const list = await fetch('/api/me/lessons').then((r) => (r.ok ? r.json() : [])).catch(() => []);
+    const rows = list.filter((l) => l.endedAt && l.id !== skipId);
+    $('past').hidden = !rows.length;
+    const ul = $('pastList');
+    ul.textContent = '';
+    for (const l of rows.slice(0, 20)) {
+      const li = document.createElement('li');
+      const info = document.createElement('div');
+      const t = document.createElement('strong');
+      t.textContent = l.title || fmtDate(l.startedAt);
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = `${l.title ? fmtDate(l.startedAt) + '. ' : ''}You answered ${l.answered} of ${l.questions}` +
+        (l.stars ? `, ${l.stars} highlighted` : '');
+      info.append(t, meta);
+      const a = document.createElement('a');
+      a.className = 'btn quiet small';
+      a.href = `/api/me/lessons/${encodeURIComponent(l.id)}/notes.pdf`;
+      a.setAttribute('download', '');
+      a.textContent = 'Download notes';
+      li.append(info, a);
+      ul.append(li);
+    }
+  }
+
+  // ---------- question ----------
+  function draftKey(id) { return 'hu:draft:' + id; }
+  function loadDraft(id) { try { return JSON.parse(localStorage.getItem(draftKey(id)) || 'null'); } catch { return null; } }
+  function saveDraft() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      if (!qid) return;
+      try {
+        localStorage.setItem(draftKey(qid), JSON.stringify({ text: $('answerText').value, strokes: pad ? pad.getStrokes() : [] }));
+      } catch {}
+    }, 400);
+  }
+
+  function buildQuestion(q, mine) {
+    qid = q.id;
+    sentOnce = !!mine;
+    lastStarred = !!(mine && mine.starred);
+    lastFeedback = (mine && mine.feedback) || '';
+    show('question');
+
+    const qt = $('qText');
+    qt.textContent = q.text || 'Answer the question on the board';
+    qt.classList.toggle('board', !q.text);
+
+    $('qImage').hidden = !q.image || q.mode === 'draw';
+    if (q.image) $('qImage').src = '/media/' + encodeURIComponent(q.image);
+
+    $('typeArea').hidden = $('drawArea').hidden = $('choiceArea').hidden = true;
+    $('modeTabs').hidden = q.mode !== 'either';
+    $('answerText').value = '';
+    pad = null;
+    $('drawArea').textContent = '';
+
+    const draft = loadDraft(q.id);
+
+    if (q.mode === 'choice') {
+      $('choiceArea').hidden = false;
+      $('choiceArea').textContent = '';
+      q.options.forEach((opt, i) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'choice'; b.dataset.i = i;
+        const l = document.createElement('span'); l.className = 'letter'; l.textContent = LETTERS[i];
+        const t = document.createElement('span'); t.textContent = opt;
+        const m = document.createElement('span'); m.className = 'mark';
+        b.append(l, t, m);
+        b.onclick = () => sendChoice(i);
+        $('choiceArea').append(b);
+      });
+      $('sendBtn').hidden = true;
+      return;
+    }
+    $('sendBtn').hidden = false;
+
+    if (q.mode !== 'draw') {
+      $('answerText').value = (draft && draft.text) || (mine && mine.text) || '';
+    }
+    if (q.mode !== 'text') {
+      pad = new DrawPad($('drawArea'), { onChange: () => { saveDraft(); markChanged(); } });
+      pad.setBackground(q.image ? '/media/' + encodeURIComponent(q.image) : null).then(() => {
+        if (draft && draft.strokes && draft.strokes.length) pad.setStrokes(draft.strokes);
+        else if (mine && mine.drawing) pad.setBase('/media/' + encodeURIComponent(mine.drawing));
+      });
+    }
+    tab = q.mode === 'draw' ? 'draw' : q.mode === 'text' ? 'type'
+      : (q.image || (mine && mine.drawing && !mine.text)) ? 'draw' : 'type';
+    setTab(tab);
+  }
+
+  function setTab(t) {
+    tab = t;
+    const q = state && state.question;
+    $('typeArea').hidden = t !== 'type';
+    $('drawArea').hidden = t !== 'draw';
+    if (q && q.image && q.mode === 'either') $('qImage').hidden = t === 'draw';
+    for (const b of $('modeTabs').querySelectorAll('button')) b.setAttribute('aria-selected', String(b.dataset.mode === t));
+    if (t === 'draw' && pad) requestAnimationFrame(() => pad.resize());
+  }
+  $('modeTabs').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.mode); });
+  $('answerText').addEventListener('input', () => { saveDraft(); markChanged(); });
+
+  function markChanged() {
+    if (sentOnce && state && state.question && !state.question.closed) {
+      $('sendStatus').textContent = 'You have changed your answer. Send it again to update it.';
+      $('sendBtn').textContent = 'Update answer';
+    }
+  }
+
+  function updateQuestion(q, mine) {
+    const closed = q.closed || state.locked;
+    $('answerText').readOnly = !!q.closed;
+    $('drawArea').style.pointerEvents = q.closed ? 'none' : '';
+    $('sendBtn').disabled = !!closed;
+    $('sendBtn').textContent = mine ? 'Update answer' : 'Send answer';
+
+    // feedback (private to this pupil)
+    const fb = (mine && mine.feedback) || '';
+    $('feedback').hidden = !fb;
+    $('feedbackText').textContent = fb;
+    if (fb && fb !== lastFeedback) toast('Your teacher left you a comment');
+    lastFeedback = fb;
+
+    if (mine && mine.starred && !lastStarred) toast('Your teacher highlighted your answer', 'star');
+    lastStarred = !!(mine && mine.starred);
+
+    const status = $('sendStatus');
+    status.textContent = '';
+    if (q.mode === 'choice') {
+      for (const b of $('choiceArea').querySelectorAll('.choice')) {
+        const i = Number(b.dataset.i);
+        b.setAttribute('aria-pressed', String(mine && mine.choice === i));
+        b.disabled = !!closed;
+        b.classList.toggle('correct', q.revealed && q.correct === i);
+        b.querySelector('.mark').textContent = q.revealed && q.correct === i ? 'Correct answer' : '';
+      }
+      if (q.revealed && mine) status.textContent = mine.choice === q.correct ? 'You got it right.' : `The answer was ${LETTERS[q.correct]}.`;
+      else if (q.closed) status.textContent = 'Answers are closed.';
+      else if (mine) status.textContent = 'Sent. You can change your choice until answers close.';
+      else status.textContent = 'Tap an answer to send it.';
+      return;
+    }
+    if (mine && mine.starred) {
+      const s = document.createElement('span'); s.className = 'hl'; s.textContent = 'Your teacher highlighted this answer';
+      status.append(s);
+    } else if (q.closed) status.textContent = mine ? 'Answers are closed. Your answer was sent.' : 'Answers are closed.';
+    else if (mine) status.textContent = 'Sent. You can change it until your teacher closes answers.';
+  }
+
+  function sendChoice(i) {
+    if (!socket || !state || !state.question) return;
+    socket.emit('answer', { questionId: state.question.id, choice: i }, (r) => {
+      if (r && r.error) toast(r.error);
+    });
+  }
+
+  $('sendBtn').addEventListener('click', () => {
+    const q = state && state.question;
+    if (!q || !socket) return;
+    const payload = { questionId: q.id };
+    if (q.mode !== 'draw') payload.text = $('answerText').value;
+    if (pad && q.mode !== 'text') {
+      if (!pad.isEmpty()) payload.drawing = pad.toDataURL();
+      else if (state.myAnswer && state.myAnswer.drawing) payload.clearDrawing = true;
+    }
+    if (!payload.drawing && !(payload.text || '').trim()) {
+      toast(q.mode === 'draw' ? 'Write your answer first' : 'Your answer is empty');
+      return;
+    }
+    const btn = $('sendBtn');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    socket.timeout(15000).emit('answer', payload, (err, r) => {
+      btn.disabled = false;
+      if (err) { btn.textContent = 'Send answer'; toast('Not sent. Check the Wi-Fi and try again'); return; }
+      if (r && r.error) { btn.textContent = 'Send answer'; toast(r.error); return; }
+      sentOnce = true;
+      $('sendStatus').textContent = `Sent at ${fmtTime(Date.now())}. You can change it until your teacher closes answers.`;
+      btn.textContent = 'Update answer';
+    });
+  });
+
+  start();
+})();
