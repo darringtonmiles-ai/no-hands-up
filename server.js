@@ -64,6 +64,7 @@ function liveOf(cls) {
   if (!cls.live.hands) cls.live.hands = {};        // studentId -> time the hand went up
   if (cls.live.locked == null) cls.live.locked = false;
   if (!cls.settings) cls.settings = { helpHand: false };
+  if (cls.settings.autoLeaderboard == null) cls.settings.autoLeaderboard = true; // leaderboard on iPads when answers close
   return cls.live;
 }
 const classQuestions = (lessonId) =>
@@ -91,7 +92,7 @@ function teacherSnapshot(classId) {
     .map((aid) => db().answers[aid]).filter(Boolean).map(publicAnswer);
   const askedItemIds = lesson && !lesson.endedAt ? classQuestions(lesson.id).map((x) => x.sourceItemId).filter(Boolean) : [];
   return {
-    class: { id: cls.id, name: cls.name, code: cls.code },
+    class: { id: cls.id, name: cls.name, code: cls.code, yearGroup: yearGroupOf(cls) },
     settings: cls.settings,
     locked: live.locked,
     hands: cls.settings.helpHand ? live.hands : {},
@@ -119,7 +120,7 @@ function tallyFor(q) {
 }
 function pupilQuestion(q) {
   if (!q) return null;
-  return { id: q.id, text: q.text, mode: q.mode, options: q.options, image: q.image, closed: q.closed,
+  return { id: q.id, text: q.text, mode: q.mode, options: q.options, reason: !!q.reason, image: q.image, closed: q.closed,
     revealed: !!q.revealed, correct: q.revealed ? q.correct : null };
 }
 function pupilState(student) {
@@ -137,7 +138,67 @@ function pupilState(student) {
     locked: !!live.locked && !!lesson && !lesson.endedAt,
     helpHand: !!cls.settings.helpHand && !!lesson && !lesson.endedAt,
     handUp: !!(cls.settings.helpHand && live.hands[student.id]),
+    screen: lesson && !lesson.endedAt ? classScreen(cls, student, q, lesson) : null,
   };
+}
+
+// What the teacher has chosen to show to the whole class, as it appears on one pupil's iPad.
+function classScreen(cls, student, q, lesson) {
+  const b = liveOf(cls).board;
+  if (b.view === 'spotlight') {
+    const answers = (b.answerIds || []).map((id) => db().answers[id]).filter((a) => a && a.classId === cls.id);
+    if (!answers.length) return null;
+    const qs = answers[0] && db().questions[answers[0].questionId];
+    return {
+      view: 'spotlight',
+      key: 'spot:' + answers.map((a) => a.id + a.submittedAt).join(','),
+      questionText: qs ? qs.text : '',
+      answers: answers.map((a) => {
+        const aq = db().questions[a.questionId];
+        const who = db().students[a.studentId];
+        return { id: a.id, text: a.text, drawing: a.drawing, mine: a.studentId === student.id,
+          choice: a.choice, choiceText: aq && a.choice != null ? aq.options[a.choice] : null,
+          name: b.showNames && who ? who.name : null };
+      }),
+    };
+  }
+  if (b.view === 'leaderboard') {
+    const top = (rows) => rows.filter((r) => r.stars > 0).slice(0, 10).map((r) => ({ name: r.name, stars: r.stars, me: r.id === student.id }));
+    const lessonRows = lessonLeaderboard(cls.id, lesson.id);
+    const allRows = leaderboard(cls.id, 0);
+    const meL = lessonRows.find((r) => r.id === student.id);
+    const meA = allRows.find((r) => r.id === student.id);
+    const yg = yearGroupOf(cls);
+    let year = null;
+    if (cls.settings.showYearGroup && yg) {
+      const yRows = yearLeaderboard(yg, 0);
+      year = { name: yg, rows: yRows.filter((r) => r.stars > 0).slice(0, 10)
+        .map((r) => ({ name: r.name, className: r.className, stars: r.stars, me: r.id === student.id })) };
+    }
+    return { view: 'leaderboard', key: 'lb:' + (q ? q.id : lesson.id),
+      lesson: top(lessonRows), all: top(allRows), year,
+      me: { lesson: meL ? meL.stars : 0, all: meA ? meA.stars : 0 } };
+  }
+  if (b.view === 'results' && q && q.mode === 'choice') {
+    const mine = answersFor(q.id).find((a) => a.studentId === student.id);
+    return { view: 'results', key: 'res:' + q.id + (q.revealed ? ':r' : ''), questionText: q.text, options: q.options, tally: tallyFor(q),
+      revealed: !!q.revealed, correct: q.revealed ? q.correct : null, myChoice: mine ? mine.choice : null };
+  }
+  return null;
+}
+
+// Stars per pupil in one lesson.
+function lessonLeaderboard(classId, lessonId) {
+  const rows = new Map();
+  for (const s of Object.values(db().students)) {
+    if (s.classId === classId && !s.removed) rows.set(s.id, { id: s.id, name: s.name, stars: 0 });
+  }
+  for (const a of Object.values(db().answers)) {
+    if (a.lessonId !== lessonId || !a.starred) continue;
+    const r = rows.get(a.studentId);
+    if (r) r.stars++;
+  }
+  return [...rows.values()].sort((a, b) => b.stars - a.stars || a.name.localeCompare(b.name));
 }
 
 const pending = new Map();
@@ -204,10 +265,27 @@ app.post('/api/password', requireTeacher, (req, res) => {
 });
 
 // ---------- classes ----------
+// Year group: set by the teacher, or worked out from the class name ("L6A" -> "L6", "U6E2" -> "U6", "12B Physics" -> "12").
+function yearGroupOf(c) {
+  if (typeof c.yearGroup === 'string') return c.yearGroup;
+  const m = /^([A-Za-z]{0,3}\d{1,2})/.exec((c.name || '').trim());
+  return m ? m[1].toUpperCase() : '';
+}
+// Top pupils across every (non-archived) class in a year group.
+function yearLeaderboard(yearGroup, since) {
+  if (!yearGroup) return [];
+  const rows = [];
+  for (const c of Object.values(db().classes)) {
+    if (c.archived || yearGroupOf(c) !== yearGroup) continue;
+    for (const r of leaderboard(c.id, since)) rows.push({ ...r, className: c.name });
+  }
+  return rows.sort((a, b) => b.stars - a.stars || b.answers - a.answers || a.name.localeCompare(b.name));
+}
+
 function classSummary(c) {
   const pupils = Object.values(db().students).filter((s) => s.classId === c.id && !s.removed).length;
   const lessons = Object.values(db().lessons).filter((l) => l.classId === c.id).length;
-  return { id: c.id, name: c.name, code: c.code, archived: !!c.archived, createdAt: c.createdAt, pupils, lessons };
+  return { id: c.id, name: c.name, code: c.code, archived: !!c.archived, createdAt: c.createdAt, pupils, lessons, yearGroup: yearGroupOf(c) };
 }
 app.get('/api/classes', requireTeacher, (req, res) => {
   res.json(Object.values(db().classes).sort((a, b) => a.createdAt - b.createdAt).map(classSummary));
@@ -227,6 +305,7 @@ app.patch('/api/classes/:id', requireTeacher, (req, res) => {
   if (req.body.name != null) c.name = clean(req.body.name, 60) || c.name;
   if (req.body.archived != null) c.archived = !!req.body.archived;
   if (req.body.newCode) c.code = newJoinCode();
+  if (req.body.yearGroup != null) c.yearGroup = clean(req.body.yearGroup, 12).toUpperCase();
   store.save();
   broadcast(c.id);
   res.json(classSummary(c));
@@ -390,7 +469,7 @@ function cleanItem(it) {
   // Sets are edited live, so blank options are kept here and dropped when the question is asked.
   const { options, correct } = mode === 'choice' ? cleanOptions(it.options, it.correct, true) : { options: [], correct: null };
   const image = it.image && String(it.image).startsWith('q_') && store.mediaPath(it.image) ? it.image : null;
-  return { id: /^[\w-]{6,30}$/.test(it.id || '') ? it.id : store.id(), text: clean(it.text, 1000), mode, options, correct, image };
+  return { id: /^[\w-]{6,30}$/.test(it.id || '') ? it.id : store.id(), text: clean(it.text, 1000), mode, options, correct, reason: mode === 'choice' && !!it.reason, image };
 }
 app.get('/api/sets', requireTeacher, (req, res) => {
   res.json(Object.values(db().sets).sort((a, b) => b.updatedAt - a.updatedAt));
@@ -430,8 +509,12 @@ app.get('/media/:file', (req, res) => {
   if (!p) return res.status(404).end();
   if (f.startsWith('a_') && !isTeacher(req.headers.cookie)) {
     const st = studentFrom(req.headers.cookie);
-    const own = st && Object.values(db().answers).some((a) => a.drawing === f && a.studentId === st.id);
-    if (!own) return res.status(403).end();
+    const ans = st && Object.values(db().answers).find((a) => a.drawing === f);
+    const own = ans && ans.studentId === st.id;
+    // Classmates may see a handwritten answer only while the teacher is showing it to the class.
+    const cls = ans && db().classes[ans.classId];
+    const shown = cls && st.classId === cls.id && liveOf(cls).board.view === 'spotlight' && (cls.live.board.answerIds || []).includes(ans.id);
+    if (!own && !shown) return res.status(403).end();
   }
   res.set('Cache-Control', 'private, max-age=86400');
   res.sendFile(p);
@@ -605,26 +688,32 @@ io.on('connection', (socket) => {
       const isNew = !a;
       if (!a) a = { id: store.id(), questionId: q.id, lessonId: q.lessonId, classId: cls.id, studentId: s.id, text: '', drawing: null, choice: null, edits: 0 };
       try {
+        let choice = null;
         if (q.mode === 'choice') {
-          const c = Number(msg.choice);
-          if (!Number.isInteger(c) || c < 0 || c >= q.options.length) return ack({ error: 'Pick one of the options' });
-          a.choice = c;
-        } else {
+          choice = Number(msg.choice);
+          if (!Number.isInteger(choice) || choice < 0 || choice >= q.options.length) return ack({ error: 'Pick one of the options' });
+        }
+        // Written part: any non-choice question, or a multiple-choice question that asks for a reason.
+        const needsWriting = q.mode !== 'choice' || q.reason;
+        if (needsWriting) {
           const text = clean(msg.text, 2000);
-          let drawing = a.drawing;
-          if (msg.drawing) {
-            if (q.mode === 'text') return ack({ error: 'This question is typed answers only' });
-            const file = store.saveMedia('a', msg.drawing, 3e6);
-            if (a.drawing) store.removeMedia(a.drawing);
-            drawing = file;
-          } else if (msg.clearDrawing && a.drawing) {
-            store.removeMedia(a.drawing); drawing = null;
+          const keepOld = !msg.drawing && !msg.clearDrawing ? a.drawing : null;
+          if (msg.drawing && q.mode === 'text') return ack({ error: 'This question is typed answers only' });
+          if (q.mode === 'draw' && !msg.drawing && !keepOld) return ack({ error: 'This question needs a handwritten answer' });
+          if (!text && !msg.drawing && !keepOld) {
+            return ack({ error: q.mode === 'choice' ? 'Give a reason for your answer, then send it' : 'Your answer is empty' });
           }
-          if (q.mode === 'draw' && text && !drawing) return ack({ error: 'This question needs a handwritten answer' });
-          if (!text && !drawing) return ack({ error: 'Your answer is empty' });
+          let drawing = keepOld;
+          if (msg.drawing) {
+            drawing = store.saveMedia('a', msg.drawing, 3e6);
+            if (a.drawing) store.removeMedia(a.drawing);
+          } else if (msg.clearDrawing && a.drawing) {
+            store.removeMedia(a.drawing);
+          }
           a.text = q.mode === 'draw' ? '' : text;
           a.drawing = drawing;
         }
+        if (q.mode === 'choice') a.choice = choice;
       } catch (e) { return ack({ error: e.message }); }
       if (!isNew) a.edits = (a.edits || 0) + 1;
       a.submittedAt = now();
@@ -673,8 +762,15 @@ io.on('connection', (socket) => {
     let options = [];
     let correct = null;
     if (mode === 'choice') {
-      ({ options, correct } = cleanOptions(m.options, m.correct));
-      if (options.length < 2) return ack({ error: 'Add at least two options' });
+      const raw = (Array.isArray(m.options) ? m.options : []).slice(0, 6);
+      if (raw.length >= 2 && raw.every((o) => !clean(o, 200))) {
+        // Letters only: the options are on the teacher's slide, pupils just see A, B, C...
+        options = raw.map(() => '');
+        correct = Number.isInteger(m.correct) && m.correct >= 0 && m.correct < options.length ? m.correct : null;
+      } else {
+        ({ options, correct } = cleanOptions(m.options, m.correct));
+        if (options.length < 2) return ack({ error: 'Add at least two options, or leave them all blank to use letters only' });
+      }
     }
     const image = m.image && store.mediaPath(m.image) && m.image.startsWith('q_') ? m.image : null;
     // A question with no text is fine: pupils are told to answer the question on the board.
@@ -682,7 +778,8 @@ io.on('connection', (socket) => {
     const live = liveOf(cls);
     if (live.questionId && db().questions[live.questionId]) db().questions[live.questionId].closed = true;
     const sourceItemId = typeof m.sourceItemId === 'string' ? m.sourceItemId.slice(0, 30) : null;
-    const q = { id: store.id(), classId: cls.id, lessonId: lesson.id, text, mode, options, correct, revealed: false, image,
+    const reason = mode === 'choice' && !!m.reason;
+    const q = { id: store.id(), classId: cls.id, lessonId: lesson.id, text, mode, options, correct, reason, revealed: false, image,
       createdAt: now(), closed: false, sourceItemId };
     db().questions[q.id] = q;
     live.questionId = q.id;
@@ -696,6 +793,9 @@ io.on('connection', (socket) => {
     const q = cls && db().questions[liveOf(cls).questionId];
     if (!q) return ack({ error: 'No question is live' });
     q.closed = !!closed;
+    // Closing answers puts the leaderboard on every iPad (unless the teacher has turned that off).
+    if (q.closed && cls.settings.autoLeaderboard) liveOf(cls).board = { ...cls.live.board, view: 'leaderboard' };
+    if (!q.closed && cls.live.board.view === 'leaderboard') cls.live.board = { ...cls.live.board, view: 'question' };
     touch(cls.id);
     ack({ ok: true });
   });
@@ -706,7 +806,7 @@ io.on('connection', (socket) => {
     if (!q || q.mode !== 'choice') return ack({ error: 'No multiple-choice question is live' });
     if (q.correct == null && revealed) return ack({ error: 'Mark the correct option first' });
     q.revealed = !!revealed;
-    if (revealed) q.closed = true;
+    if (revealed) { q.closed = true; liveOf(cls).board = { ...cls.live.board, view: 'results' }; }
     touch(cls.id);
     ack({ ok: true });
   });
@@ -726,6 +826,11 @@ io.on('connection', (socket) => {
     a.starred = !!m.starred;
     a.starredAt = a.starred ? now() : null;
     touch(a.classId);
+    // Other classes in the same year group showing the year-group top 10 get the new star too.
+    const yg = yearGroupOf(db().classes[a.classId]);
+    for (const c of Object.values(db().classes)) {
+      if (c.id !== a.classId && c.settings && c.settings.showYearGroup && yearGroupOf(c) === yg) broadcast(c.id);
+    }
     ack({ ok: true });
   });
 
@@ -769,6 +874,8 @@ io.on('connection', (socket) => {
       cls.settings.helpHand = !!m.helpHand;
       if (!cls.settings.helpHand) cls.live.hands = {};
     }
+    if (m.autoLeaderboard != null) cls.settings.autoLeaderboard = !!m.autoLeaderboard;
+    if (m.showYearGroup != null) cls.settings.showYearGroup = !!m.showYearGroup;
     touch(cls.id);
     ack({ ok: true });
   });
@@ -781,9 +888,12 @@ io.on('connection', (socket) => {
     ack({ ok: true });
   });
 
-  socket.on('leaderboard', (since, ack = () => {}) => {
-    if (!own(classId)) return ack({ error: 'Open a class first' });
-    ack({ ok: true, rows: leaderboard(classId, Number(since) || 0) });
+  socket.on('leaderboard', (m, ack = () => {}) => {
+    const cls = own(classId);
+    if (!cls) return ack({ error: 'Open a class first' });
+    const since = Number(typeof m === 'object' && m ? m.since : m) || 0;
+    if (m && m.scope === 'year') return ack({ ok: true, yearGroup: yearGroupOf(cls), rows: yearLeaderboard(yearGroupOf(cls), since) });
+    ack({ ok: true, rows: leaderboard(classId, since) });
   });
 
   socket.on('lesson:title', (title, ack = () => {}) => {

@@ -10,10 +10,13 @@
   let lastStarred = false;
   let lastFeedback = '';
   let saveTimer = null;
+  let picked = null;       // option chosen on a "multiple choice + reason" question, not yet sent
+  // How the pupil writes for a question: 'text', 'draw', 'either', or null (plain multiple choice).
+  const writeMode = (q) => (q.mode === 'choice' ? (q.reason ? 'either' : null) : q.mode);
 
   // ---------- screens ----------
   function show(id) {
-    for (const s of ['join', 'waiting', 'question']) $(s).hidden = s !== id;
+    for (const s of ['join', 'waiting', 'question', 'classScreen']) $(s).hidden = s !== id;
   }
   function toast(text, kind) {
     const t = document.createElement('div');
@@ -157,10 +160,130 @@
     if (!s.question) {
       qid = null; pad = null;
       renderWaiting(s);
+    } else {
+      if (s.question.id !== qid) buildQuestion(s.question, s.myAnswer);
+      updateQuestion(s.question, s.myAnswer);
+    }
+
+    // Whatever the teacher is showing the class (highlighted answers, leaderboard, results) takes the screen,
+    // unless this pupil has tapped "Back to my answer" for it.
+    const scr = s.screen;
+    if (scr && scr.key !== dismissedKey) {
+      renderClassScreen(scr, s);
+      show('classScreen');
+    } else {
+      show(s.question ? 'question' : 'waiting');
+    }
+  }
+
+  let dismissedKey = null;
+  let shownKey = null;
+  $('backToAnswer').addEventListener('click', () => {
+    dismissedKey = state && state.screen ? state.screen.key : null;
+    render(state);
+  });
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  function renderClassScreen(scr, s) {
+    const body = $('csBody');
+    const isNew = scr.key !== shownKey;
+    shownKey = scr.key;
+    body.textContent = '';
+    const canAnswer = s.question && !s.question.closed && !s.locked;
+    $('backToAnswer').hidden = !canAnswer;
+
+    if (scr.view === 'spotlight') {
+      $('csTitle').textContent = scr.answers.length === 1 ? 'Highlighted answer' : 'Highlighted answers';
+      $('csSub').textContent = scr.questionText || '';
+      $('csSub').hidden = !scr.questionText;
+      const grid = el('div', 'cs-grid n' + Math.min(scr.answers.length, 4));
+      scr.answers.forEach((a, i) => {
+        const card = el('figure', 'cs-card' + (a.mine ? ' mine' : ''));
+        if (a.choiceText != null) {
+          const c = el('p', 'cs-choice');
+          c.append(el('span', 'letter', LETTERS[a.choice]), el('span', null, a.choiceText));
+          card.append(c);
+        }
+        if (a.text) card.append(el('blockquote', 'cs-text', a.text));
+        if (a.drawing) {
+          const img = el('img', 'cs-img');
+          img.src = '/media/' + encodeURIComponent(a.drawing);
+          img.alt = 'Handwritten answer';
+          card.append(img);
+        }
+        const cap = el('figcaption');
+        if (a.mine) cap.append(el('span', 'hl', 'Your answer'));
+        else cap.textContent = a.name || (scr.answers.length > 1 ? `Answer ${i + 1}` : '');
+        card.append(cap);
+        grid.append(card);
+      });
+      body.append(grid);
+      if (isNew && scr.answers.some((a) => a.mine)) toast('Your answer is being shown to the class', 'star');
       return;
     }
-    if (s.question.id !== qid) buildQuestion(s.question, s.myAnswer);
-    updateQuestion(s.question, s.myAnswer);
+
+    if (scr.view === 'leaderboard') {
+      $('csTitle').textContent = 'Leaderboard';
+      $('csSub').textContent = 'Stars for answers your teacher highlighted';
+      $('csSub').hidden = false;
+      const cols = el('div', 'lb-cols');
+      const columns = [['This lesson', scr.lesson], ['All time', scr.all]];
+      if (scr.year) columns.push([`${scr.year.name} year group, all time`, scr.year.rows]);
+      if (scr.year) cols.classList.add('three');
+      for (const [title, rows] of columns) {
+        const col = el('section', 'lb-col');
+        col.append(el('h2', null, title));
+        if (!rows.length) col.append(el('p', 'muted', 'No stars yet.'));
+        else {
+          const max = Math.max(...rows.map((r) => r.stars));
+          const ol = el('ol', 'lb-list');
+          rows.forEach((r, i) => {
+            const li = el('li', r.me ? 'me' : null);
+            const rank = rows.findIndex((x) => x.stars === r.stars) + 1;
+            const nm = el('span', 'lb-name', r.me ? `${r.name} (you)` : r.name);
+            if (r.className) nm.append(el('span', 'lb-class', ' ' + r.className));
+            li.append(el('span', 'lb-rank', String(rank)), nm);
+            const bar = el('span', 'lb-bar'); const fill = el('span'); fill.style.width = (r.stars / max) * 100 + '%'; bar.append(fill);
+            li.append(bar, el('span', 'lb-stars', String(r.stars)));
+            ol.append(li);
+          });
+          col.append(ol);
+        }
+        cols.append(col);
+      }
+      body.append(cols);
+      const me = el('p', 'lb-me');
+      me.textContent = `You have ${scr.me.lesson} ${scr.me.lesson === 1 ? 'star' : 'stars'} this lesson and ${scr.me.all} in total.`;
+      body.append(me);
+      return;
+    }
+
+    if (scr.view === 'results') {
+      $('csTitle').textContent = 'Results';
+      $('csSub').textContent = scr.questionText || '';
+      $('csSub').hidden = !scr.questionText;
+      const total = scr.tally.reduce((a, b) => a + b, 0);
+      const max = Math.max(1, ...scr.tally);
+      const bars = el('div', 'cs-bars');
+      scr.options.forEach((o, i) => {
+        const right = scr.revealed && scr.correct === i;
+        const row = el('div', 'cs-bar-row' + (right ? ' right' : '') + (scr.revealed && !right ? ' dim' : ''));
+        row.append(el('span', 'letter', LETTERS[i]), el('span', 'cs-bar-label', (o || '') + (scr.myChoice === i ? (o ? ' (your answer)' : 'Your answer') : '')));
+        const bar = el('span', 'cs-bar'); const fill = el('span'); fill.style.width = (scr.tally[i] / max) * 100 + '%'; bar.append(fill);
+        row.append(bar, el('span', 'cs-bar-n', total ? Math.round((scr.tally[i] / total) * 100) + '%' : '0%'));
+        bars.append(row);
+      });
+      body.append(bars);
+      if (scr.revealed && scr.myChoice != null) {
+        body.append(el('p', 'lb-me', scr.myChoice === scr.correct ? 'You got it right.' : `The answer was ${LETTERS[scr.correct]}.`));
+      }
+    }
   }
 
   $('handBtn').addEventListener('click', () => {
@@ -170,7 +293,6 @@
 
   // ---------- waiting / lesson ended ----------
   function renderWaiting(s) {
-    show('waiting');
     const ended = s.lesson && s.lesson.ended;
     $('waitTitle').textContent = ended ? 'Lesson finished' : `You're in, ${s.student.name.split(' ')[0]}`;
     $('waitText').textContent = ended ? '' : 'Your teacher’s question will appear here.';
@@ -225,17 +347,19 @@
     sentOnce = !!mine;
     lastStarred = !!(mine && mine.starred);
     lastFeedback = (mine && mine.feedback) || '';
-    show('question');
 
     const qt = $('qText');
     qt.textContent = q.text || 'Answer the question on the board';
     qt.classList.toggle('board', !q.text);
 
-    $('qImage').hidden = !q.image || q.mode === 'draw';
+    const wm = writeMode(q);
+    picked = mine && mine.choice != null ? mine.choice : null;
+    $('qImage').hidden = !q.image || wm === 'draw';
     if (q.image) $('qImage').src = '/media/' + encodeURIComponent(q.image);
 
     $('typeArea').hidden = $('drawArea').hidden = $('choiceArea').hidden = true;
-    $('modeTabs').hidden = q.mode !== 'either';
+    $('modeTabs').hidden = wm !== 'either';
+    $('reasonPrompt').hidden = !(q.mode === 'choice' && q.reason);
     $('answerText').value = '';
     pad = null;
     $('drawArea').textContent = '';
@@ -245,33 +369,35 @@
     if (q.mode === 'choice') {
       $('choiceArea').hidden = false;
       $('choiceArea').textContent = '';
+      // Letters only (options are on the teacher's slide): big A / B / C / D buttons.
+      $('choiceArea').classList.toggle('letters', q.options.every((o) => !o));
       q.options.forEach((opt, i) => {
         const b = document.createElement('button');
         b.type = 'button'; b.className = 'choice'; b.dataset.i = i;
         const l = document.createElement('span'); l.className = 'letter'; l.textContent = LETTERS[i];
-        const t = document.createElement('span'); t.textContent = opt;
+        const t = document.createElement('span'); t.className = 'opt-text'; t.textContent = opt;
+        if (!opt) b.setAttribute('aria-label', 'Option ' + LETTERS[i]);
         const m = document.createElement('span'); m.className = 'mark';
         b.append(l, t, m);
-        b.onclick = () => sendChoice(i);
+        b.onclick = () => (q.reason ? pickChoice(i) : sendChoice(i));
         $('choiceArea').append(b);
       });
-      $('sendBtn').hidden = true;
-      return;
     }
+    if (!wm) { $('sendBtn').hidden = true; return; }
     $('sendBtn').hidden = false;
 
-    if (q.mode !== 'draw') {
+    if (wm !== 'draw') {
       $('answerText').value = (draft && draft.text) || (mine && mine.text) || '';
     }
-    if (q.mode !== 'text') {
+    if (wm !== 'text') {
       pad = new DrawPad($('drawArea'), { onChange: () => { saveDraft(); markChanged(); } });
       pad.setBackground(q.image ? '/media/' + encodeURIComponent(q.image) : null).then(() => {
         if (draft && draft.strokes && draft.strokes.length) pad.setStrokes(draft.strokes);
         else if (mine && mine.drawing) pad.setBase('/media/' + encodeURIComponent(mine.drawing));
       });
     }
-    tab = q.mode === 'draw' ? 'draw' : q.mode === 'text' ? 'type'
-      : (q.image || (mine && mine.drawing && !mine.text)) ? 'draw' : 'type';
+    tab = wm === 'draw' ? 'draw' : wm === 'text' ? 'type'
+      : ((q.image && q.mode !== 'choice') || (mine && mine.drawing && !mine.text)) ? 'draw' : 'type';
     setTab(tab);
   }
 
@@ -284,7 +410,24 @@
     for (const b of $('modeTabs').querySelectorAll('button')) b.setAttribute('aria-selected', String(b.dataset.mode === t));
     if (t === 'draw' && pad) requestAnimationFrame(() => pad.resize());
   }
-  $('modeTabs').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.mode); });
+  $('modeTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    setTab(b.dataset.mode);
+    bringIntoView(b.dataset.mode === 'draw' ? $('drawArea') : $('typeArea'));
+  });
+  // Scroll the writing area into view (on an iPad it can start below the screen when there are options above it).
+  function bringIntoView(el) {
+    requestAnimationFrame(() => {
+      const r = el.getBoundingClientRect();
+      const sendBar = document.querySelector('.send-row');
+      const bottomLimit = window.innerHeight - (sendBar ? sendBar.offsetHeight : 0) - 8;
+      if (r.top < 70 || r.bottom > bottomLimit) {
+        const target = window.scrollY + r.top - Math.max(70, (bottomLimit - r.height) / 2);
+        window.scrollTo({ top: Math.max(0, target), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      }
+    });
+  }
   $('answerText').addEventListener('input', () => { saveDraft(); markChanged(); });
 
   function markChanged() {
@@ -316,15 +459,19 @@
     if (q.mode === 'choice') {
       for (const b of $('choiceArea').querySelectorAll('.choice')) {
         const i = Number(b.dataset.i);
-        b.setAttribute('aria-pressed', String(mine && mine.choice === i));
+        b.setAttribute('aria-pressed', String(q.reason ? picked === i : !!(mine && mine.choice === i)));
         b.disabled = !!closed;
         b.classList.toggle('correct', q.revealed && q.correct === i);
         b.querySelector('.mark').textContent = q.revealed && q.correct === i ? 'Correct answer' : '';
       }
       if (q.revealed && mine) status.textContent = mine.choice === q.correct ? 'You got it right.' : `The answer was ${LETTERS[q.correct]}.`;
       else if (q.closed) status.textContent = 'Answers are closed.';
-      else if (mine) status.textContent = 'Sent. You can change your choice until answers close.';
-      else status.textContent = 'Tap an answer to send it.';
+      else if (q.reason && mine && mine.starred) {
+        const s = document.createElement('span'); s.className = 'hl'; s.textContent = 'Your teacher highlighted this answer';
+        status.append(s);
+      }
+      else if (mine) status.textContent = q.reason ? 'Sent. You can change your answer or reason until answers close.' : 'Sent. You can change your choice until answers close.';
+      else status.textContent = q.reason ? 'Tap an answer, then explain why and send it.' : 'Tap an answer to send it.';
       return;
     }
     if (mine && mine.starred) {
@@ -332,6 +479,14 @@
       status.append(s);
     } else if (q.closed) status.textContent = mine ? 'Answers are closed. Your answer was sent.' : 'Answers are closed.';
     else if (mine) status.textContent = 'Sent. You can change it until your teacher closes answers.';
+  }
+
+  function pickChoice(i) {
+    picked = i;
+    for (const b of $('choiceArea').querySelectorAll('.choice')) b.setAttribute('aria-pressed', String(Number(b.dataset.i) === i));
+    markChanged();
+    bringIntoView(tab === 'draw' ? $('drawArea') : $('typeArea'));
+    if (tab === 'type') $('answerText').focus({ preventScroll: true });
   }
 
   function sendChoice(i) {
@@ -345,13 +500,17 @@
     const q = state && state.question;
     if (!q || !socket) return;
     const payload = { questionId: q.id };
+    if (q.mode === 'choice') {
+      if (picked == null) { toast('Tap an answer first'); return; }
+      payload.choice = picked;
+    }
     if (q.mode !== 'draw') payload.text = $('answerText').value;
     if (pad && q.mode !== 'text') {
       if (!pad.isEmpty()) payload.drawing = pad.toDataURL();
       else if (state.myAnswer && state.myAnswer.drawing) payload.clearDrawing = true;
     }
     if (!payload.drawing && !(payload.text || '').trim()) {
-      toast(q.mode === 'draw' ? 'Write your answer first' : 'Your answer is empty');
+      toast(q.mode === 'draw' ? 'Write your answer first' : q.mode === 'choice' ? 'Now explain why you chose it' : 'Your answer is empty');
       return;
     }
     const btn = $('sendBtn');

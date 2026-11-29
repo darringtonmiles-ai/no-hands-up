@@ -62,3 +62,10 @@ body.board { min-height: 100vh; display: grid; grid-template-rows: 1fr auto; fon
 .lb-bar { height: 0.9em; }
 .lb-bar span { display: block; height: 100%; background: var(--highlight); border-radius: 0.15em; min-width: 4px; }
 .lb-stars { font-family: var(--display); font-weight: 800; text-align: right; }
+
+/* Multiple choice + reason */
+.bq-reason { font-family: var(--display); font-weight: 700; font-size: 1.3em; }
+.spot-card.has-choice { grid-template-rows: auto minmax(0, 1fr) auto; }
+.spot-card.has-choice:has(img):has(blockquote) { grid-template-rows: auto minmax(0, 1fr) auto auto; }
+.spot-choice { display: flex; align-items: center; gap: 0.5em; font-weight: 700; font-size: 1.15em; margin: 0; }
+.spot-choice .letter { width: 1.7em; height: 1.7em; }

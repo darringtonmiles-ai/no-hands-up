@@ -66,25 +66,34 @@ function lessonPdf(out, { className, lesson, questions, student, mediaPath }) {
         else answerBody(doc, mine, mediaPath, W, true);
       } else if (!mine) {
         doc.font('body').fontSize(12).fillColor(GRAPHITE).text('You did not answer this question.', { width: W });
-      } else if (q.revealed && q.correct != null) {
-        doc.font('bold').fontSize(12).fillColor(INK)
-          .text(mine.choice === q.correct ? 'You got this right.' : `You chose ${LETTERS[mine.choice]}. The answer was ${LETTERS[q.correct]}.`, { width: W });
+      } else {
+        if (q.revealed && q.correct != null) {
+          doc.font('bold').fontSize(12).fillColor(INK)
+            .text(mine.choice === q.correct ? 'You got this right.' : `You chose ${LETTERS[mine.choice]}. The answer was ${LETTERS[q.correct]}.`, { width: W });
+        }
+        if (q.reason) {
+          doc.moveDown(0.4);
+          label(doc, 'Your reason', mine.starred);
+          answerBody(doc, mine, mediaPath, W, true);
+        }
       }
       const others = q.answers.filter((a) => a.starred && a.studentId !== student.id);
-      if (others.length && q.mode !== 'choice') {
+      if (others.length && (q.mode !== 'choice' || q.reason)) {
         doc.moveDown(0.6);
         label(doc, others.length === 1 ? 'Highlighted answer from the class' : 'Highlighted answers from the class', true);
         others.forEach((a, k) => {
           if (k) doc.moveDown(0.4);
+          if (q.mode === 'choice') choiceLine(doc, q, a, W);
           answerBody(doc, a, mediaPath, W);
         });
       }
-    } else if (q.mode !== 'choice') {
+    } else if (q.mode !== 'choice' || q.reason) {
       if (!q.answers.length) doc.font('body').fontSize(12).fillColor(GRAPHITE).text('No answers.', { width: W });
       q.answers.forEach((a, k) => {
         if (k) doc.moveDown(0.5);
         ensure(doc, 40);
         label(doc, a.name, a.starred);
+        if (q.mode === 'choice') choiceLine(doc, q, a, W);
         answerBody(doc, a, mediaPath, W, true);
       });
     } else {
@@ -95,6 +104,11 @@ function lessonPdf(out, { className, lesson, questions, student, mediaPath }) {
   });
 
   doc.end();
+}
+
+function choiceLine(doc, q, a, W) {
+  if (a.choice == null) return;
+  doc.font('bold').fontSize(12).fillColor(INK).text(`Chose ${LETTERS[a.choice]}. ${q.options[a.choice] || ''}`, { width: W });
 }
 
 // Feedback is private to the pupil it was written for, so it is only printed when showFeedback is true.

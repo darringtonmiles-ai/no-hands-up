@@ -87,6 +87,9 @@
       <img id="qImage" class="q-image" alt="Image for this question" hidden>
     </div>
 
+    <div id="choiceArea" class="choices" hidden></div>
+    <p id="reasonPrompt" class="reason-prompt" hidden>Now explain why you chose it</p>
+
     <div id="modeTabs" class="tabs" role="tablist" hidden>
       <button type="button" role="tab" data-mode="type">Type</button>
       <button type="button" role="tab" data-mode="draw">Write by hand</button>
@@ -97,7 +100,6 @@
       <textarea id="answerText" class="lined" maxlength="2000" placeholder="Type your answer"></textarea>
     </div>
     <div id="drawArea" class="answer-area" hidden></div>
-    <div id="choiceArea" class="choices" hidden></div>
 
     <div id="feedback" class="feedback" hidden>
       <span class="feedback-label">Your teacher says</span>
@@ -108,6 +110,17 @@
       <p id="sendStatus" class="muted" role="status" aria-live="polite"></p>
       <button id="sendBtn" class="btn big" type="button">Send answer</button>
     </div>
+  </section>
+  <!-- What the teacher is showing the whole class -->
+  <section id="classScreen" class="screen class-screen" hidden aria-live="polite">
+    <div class="cs-head">
+      <div>
+        <h1 id="csTitle"></h1>
+        <p id="csSub" class="muted"></p>
+      </div>
+      <button id="backToAnswer" class="btn quiet" type="button" hidden>Back to my answer</button>
+    </div>
+    <div id="csBody"></div>
   </section>
 </main>
 

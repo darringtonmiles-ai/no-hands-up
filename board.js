@@ -62,6 +62,7 @@
       q.text ? h('p', { class: 'bq-text', text: q.text }) : h('p', { class: 'bq-text quiet', text: 'Answer on your iPad' }),
       q.image ? h('img', { class: 'bq-img', src: media(q.image), alt: '' }) : null,
       q.mode === 'choice' ? h('ol', { class: 'bq-options' }, q.options.map((o, i) => h('li', null, h('span', { class: 'letter', text: LETTERS[i] }), h('span', { text: o })))) : null,
+      q.mode === 'choice' && q.reason ? h('p', { class: 'bq-reason', text: 'Choose an answer, then explain why' }) : null,
       h('p', { class: 'bq-count', text: q.closed ? 'Answers closed' : `${answered} of ${snap.students.length} answered` })));
   }
 
@@ -90,7 +91,8 @@
     const n = list.length;
     stage.replaceChildren(h('div', { class: 'spot' },
       q && q.text ? h('p', { class: 'spot-q', text: q.text }) : null,
-      h('div', { class: 'spot-grid n' + Math.min(n, 6) }, list.map((a, i) => h('figure', { class: 'spot-card' },
+      h('div', { class: 'spot-grid n' + Math.min(n, 6) }, list.map((a, i) => h('figure', { class: 'spot-card' + (a.choice != null ? ' has-choice' : '') },
+        a.choice != null && q && q.options ? h('p', { class: 'spot-choice' }, h('span', { class: 'letter', text: LETTERS[a.choice] }), h('span', { text: q.options[a.choice] || '' })) : null,
         a.drawing ? h('img', { src: media(a.drawing) + '?v=' + a.submittedAt, alt: 'Handwritten answer' }) : null,
         a.text ? h('blockquote', { class: 'spot-text' + (a.text.length > 220 ? ' long' : ''), text: a.text }) : null,
         h('figcaption', null, snap.board.showNames
