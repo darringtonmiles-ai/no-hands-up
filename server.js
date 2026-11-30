@@ -382,6 +382,17 @@ app.post('/api/classes/:id/pupils', requireTeacher, (req, res) => {
   res.json({ ok: true, added, skipped: names.length - added });
 });
 
+// Sign a pupil out of every device (answers, stars and PIN are kept). For shared or wrong iPads.
+app.post('/api/pupils/:id/sign-out', requireTeacher, (req, res) => {
+  const s = db().students[req.params.id];
+  if (!s) return res.status(404).json({ error: 'Pupil not found' });
+  s.token = store.id(24);
+  for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === s.id) { sock.emit('signedOut'); sock.disconnect(true); }
+  store.save();
+  broadcast(s.classId);
+  res.json({ ok: true });
+});
+
 // Reset a pupil's PIN: signs them out everywhere; they choose a new PIN next time they join.
 app.post('/api/pupils/:id/reset-pin', requireTeacher, (req, res) => {
   const s = db().students[req.params.id];
@@ -646,7 +657,10 @@ function sendPdf(res, lesson, student) {
 }
 
 // ---------- sockets ----------
+// Changes every time the server starts (e.g. after an update), so open pages know to reload.
+const VERSION = String(Date.now());
 io.on('connection', (socket) => {
+  socket.emit('version', VERSION);
   const cookie = socket.handshake.headers.cookie;
   const teacher = isTeacher(cookie);
 

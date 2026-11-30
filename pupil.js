@@ -53,7 +53,7 @@
   }
   function showJoin(message) {
     if (socket) { socket.disconnect(); socket = null; }
-    $('who').hidden = true; $('leaveBtn').hidden = true; $('handBtn').hidden = true; $('pensDown').hidden = true;
+    $('who').hidden = true; $('handBtn').hidden = true; $('pensDown').hidden = true;
     show('join');
     joinStep('code');
     $('codeError').textContent = message || '';
@@ -123,16 +123,17 @@
       $('pin').value = ''; $('pin').focus();
     } finally { $('pinBtn').disabled = false; }
   });
-  $('leaveBtn').addEventListener('click', async () => {
-    if (!confirm('Leave this class on this iPad? You can join again with the code.')) return;
-    await fetch('/api/leave', { method: 'POST' });
-    showJoin();
-  });
+  // No "join as someone else" button: pupils stay signed in on their iPad. The teacher can sign a pupil out.
+
+  // Reload when the app has been updated (the server sends a new version after a restart).
+  let appVersion = null;
+  const watchVersion = (sock) => sock.on('version', (v) => { if (appVersion && v !== appVersion) location.reload(); appVersion = v; });
 
   // ---------- live connection ----------
   function connect() {
     if (socket) socket.disconnect();
     socket = io({ auth: { role: 'pupil' } });
+    watchVersion(socket);
     socket.on('state', render);
     socket.on('auth-required', () => showJoin());
     socket.on('removed', () => showJoin('Your teacher removed you from this class.'));
@@ -146,7 +147,6 @@
     state = s;
     $('who').hidden = false;
     $('who').textContent = `${s.student.name}, ${s.class.name}`;
-    $('leaveBtn').hidden = false;
 
     // Pens down
     $('pensDown').hidden = !s.locked;

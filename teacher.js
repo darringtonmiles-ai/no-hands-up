@@ -404,12 +404,17 @@
     return { close };
   }
 
+  // Reload when the app has been updated (the server sends a new version after a restart).
+  let appVersion = null;
+  const watchVersion = (sock) => sock.on('version', (v) => { if (appVersion && v !== appVersion) location.reload(); appVersion = v; });
+
   // ---------- live class ----------
   function openClass(id) {
     if (S.classId !== id || !socket) {
       disconnect();
       S.classId = id; S.selected = new Set(); S.tab = 'lesson';
       socket = io({ auth: { role: 'teacher' } });
+      watchVersion(socket);
       socket.on('connect', () => socket.emit('watch', id, (r) => {
         if (r.error) { toast(r.error); location.hash = '#/'; return; }
         S.snap = r.snapshot; renderClass();
@@ -545,6 +550,29 @@
         onclick: async () => { const r = await emit('question:post', { ...it, sourceItemId: it.id }); if (r.ok) S.selected.clear(); } }))));
   }
 
+  // "Next question": the next unasked question in the selected set, otherwise a new question on the slide
+  // with the same answer type as the current one (letters-only for multiple choice).
+  function nextPlan(q) {
+    const set = S.sets.find((x) => x.id === S.activeSetId);
+    const asked = new Set(S.snap ? S.snap.askedItemIds : []);
+    const idx = set ? set.items.findIndex((it) => !asked.has(it.id)) : -1;
+    if (idx >= 0) {
+      const it = set.items[idx];
+      return { item: it, hint: `Asks question ${idx + 1} from "${set.title}": ${it.text || 'question on your slide'}` };
+    }
+    if (!q) return { item: null, hint: '' };
+    const label = MODES.find((m) => m.v === q.mode).label.toLowerCase();
+    const letters = q.mode === 'choice' ? ` (letters A\u2013${LETTERS[q.options.length - 1]}${q.reason ? ' + reason' : ''})` : '';
+    return { item: null, hint: `Asks a new question on your slide, answered by ${label}${letters}` };
+  }
+  async function askNext(q) {
+    const plan = nextPlan(q);
+    let r;
+    if (plan.item) r = await emit('question:post', { ...plan.item, sourceItemId: plan.item.id });
+    else if (q) r = await emit('question:post', { text: '', mode: q.mode, options: q.mode === 'choice' ? q.options.map(() => '') : [], correct: null, reason: !!q.reason });
+    if (r && r.ok) { S.selected.clear(); toast('Next question sent to pupils'); }
+  }
+
   async function endLesson() {
     if (!S.snap.lesson || S.snap.lesson.endedAt) return toast('No lesson is running');
     if (!confirm('End the lesson? Pupils will be able to download their lesson notes.')) return;
@@ -586,8 +614,11 @@
     ].filter(Boolean));
 
     if (!q) {
+      const firstUp = nextPlan(null);
       els.qHead.replaceChildren(h('div', { class: 'empty' },
         h('h2', { text: lessonLive ? 'Ask your next question' : 'Ready when you are' }),
+        firstUp.item ? h('div', null, h('button', { class: 'btn', type: 'button', title: firstUp.hint, onclick: () => askNext(null) }, 'Ask next prepared question'),
+          h('p', { class: 'muted small-print', text: firstUp.hint })) : null,
         h('p', { class: 'muted', text: snap.lesson && snap.lesson.endedAt
           ? 'The last lesson has ended and pupils can download their notes. Asking a question starts a new lesson.'
           : 'Pupils join at this website with the code ' + snap.class.code + '. Ask a question on the left and their answers appear here.' })));
@@ -599,7 +630,9 @@
     const answeredIds = new Set(snap.answers.map((a) => a.studentId));
     const modeLabel = MODES.find((m) => m.v === q.mode).label;
     const showing = ['spotlight', 'leaderboard', 'results'].includes(snap.board.view);
+    const nx = nextPlan(q);
     const headActions = h('div', { class: 'q-actions' },
+      h('button', { class: 'btn small', type: 'button', title: nx.hint, onclick: () => askNext(q) }, 'Next question'),
       h('button', { class: 'btn quiet small', type: 'button', text: q.closed ? 'Reopen answers' : 'Close answers',
         title: snap.settings.autoLeaderboard && !q.closed ? 'Pupils then see the leaderboard' : null, onclick: () => emit('question:close', !q.closed) }),
       h('button', { class: 'btn quiet small', type: 'button', text: 'Show leaderboard to class', disabled: snap.board.view === 'leaderboard',
@@ -807,6 +840,10 @@
           h('td', { class: p.hasPin ? '' : 'muted', text: p.hasPin ? 'Set' : 'Not yet' }),
           h('td', { text: String(p.stars) }), h('td', { text: String(p.answers) }),
           h('td', { class: 'actions' },
+            h('button', { class: 'btn quiet small', type: 'button', text: 'Sign out', title: 'Signs this pupil out of their iPad. Answers, stars and PIN are kept.', onclick: async () => {
+              if (!confirm(`Sign ${p.name} out of their iPad? They join again with the class code and their PIN.`)) return;
+              await api('POST', `/api/pupils/${p.id}/sign-out`); toast(`${p.name} signed out`); buildPupilsTab();
+            } }),
             p.hasPin ? h('button', { class: 'btn quiet small', type: 'button', text: 'Reset PIN', onclick: async () => {
               if (!confirm(`Reset ${p.name}'s PIN? They will be signed out and choose a new PIN next time they join.`)) return;
               await api('POST', `/api/pupils/${p.id}/reset-pin`); toast(`${p.name}'s PIN reset`); buildPupilsTab();

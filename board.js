@@ -25,6 +25,8 @@
   const RANGE_LABEL = { today: 'Today', 7: 'Last 7 days', 30: 'Last 30 days', all: 'All time' };
 
   const socket = io({ auth: { role: 'teacher' } });
+  let appVersion = null;
+  socket.on('version', (v) => { if (appVersion && v !== appVersion) location.reload(); appVersion = v; });
   socket.on('connect', () => socket.emit('watch', classId, (r) => {
     if (r.error) { stage.replaceChildren(h('p', { class: 'board-msg', text: 'This class could not be found.' })); return; }
     snap = r.snapshot; render();
