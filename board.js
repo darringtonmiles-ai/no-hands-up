@@ -31,7 +31,7 @@
     if (r.error) { stage.replaceChildren(h('p', { class: 'board-msg', text: 'This class could not be found.' })); return; }
     snap = r.snapshot; render();
   }));
-  socket.on('snapshot', (s) => { if (s && s.class.id === classId) { snap = s; render(); } });
+  socket.on('snapshot', (s) => { if (s && s.class.id === classId) { snap = s; snap._rx = Date.now(); render(); } });
   socket.on('auth-required', () => stage.replaceChildren(h('p', { class: 'board-msg', text: 'Sign in on the teacher page first, then reopen the board.' })));
 
   function render() {
@@ -65,7 +65,8 @@
       q.image ? h('img', { class: 'bq-img', src: media(q.image), alt: '' }) : null,
       q.mode === 'choice' ? h('ol', { class: 'bq-options' }, q.options.map((o, i) => h('li', null, h('span', { class: 'letter', text: LETTERS[i] }), h('span', { text: o })))) : null,
       q.mode === 'choice' && q.reason ? h('p', { class: 'bq-reason', text: 'Choose an answer, then explain why' }) : null,
-      h('p', { class: 'bq-count', text: q.closed ? 'Answers closed' : `${answered} of ${snap.students.length} answered` })));
+      h('p', { class: 'bq-count' }, q.closed ? 'Answers closed' : `${answered} of ${snap.students.length} answered`,
+        q.endsAt && !q.closed ? h('span', { class: 'bq-timer', 'data-ends': q.endsAt }) : null)));
   }
 
   function renderResults() {
@@ -120,6 +121,15 @@
           : h('p', { class: 'muted board-msg', text: 'No highlighted answers yet in this period.' })));
     });
   }
+  // countdown
+  setInterval(() => {
+    const off = snap && snap.serverNow ? snap.serverNow - (snap._rx || Date.now()) : 0;
+    for (const el of document.querySelectorAll('.bq-timer')) {
+      const left = Number(el.dataset.ends) - (Date.now() + off);
+      const secs = Math.max(0, Math.ceil(left / 1000));
+      el.textContent = left > 0 ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : "Time's up";
+    }
+  }, 250);
   // keep the leaderboard fresh while it is up
   setInterval(() => { if (snap && snap.board.view === 'leaderboard') { lbKey = null; renderLeaderboard(); } }, 15000);
 })();

@@ -105,6 +105,7 @@ function teacherSnapshot(classId) {
     tally: q && q.mode === 'choice' ? tallyFor(q) : null,
     spotlight,
     students,
+    serverNow: now(),
   };
 }
 function publicAnswer(a) {
@@ -120,7 +121,7 @@ function tallyFor(q) {
 }
 function pupilQuestion(q) {
   if (!q) return null;
-  return { id: q.id, text: q.text, mode: q.mode, options: q.options, reason: !!q.reason, image: q.image, closed: q.closed,
+  return { id: q.id, text: q.text, mode: q.mode, options: q.options, reason: !!q.reason, image: q.image, closed: q.closed, endsAt: q.endsAt || null,
     revealed: !!q.revealed, correct: q.revealed ? q.correct : null };
 }
 function pupilState(student) {
@@ -139,30 +140,41 @@ function pupilState(student) {
     helpHand: !!cls.settings.helpHand && !!lesson && !lesson.endedAt,
     handUp: !!(cls.settings.helpHand && live.hands[student.id]),
     screen: lesson && !lesson.endedAt ? classScreen(cls, student, q, lesson) : null,
+    serverNow: now(),
   };
 }
 
-// What the teacher has chosen to show to the whole class, as it appears on one pupil's iPad.
+// What the whole class sees on their iPads, as it appears to one pupil. Made of sections:
+// - highlights: answers to the current question the teacher has highlighted (starred);
+// - results: multiple-choice results, once shown or revealed;
+// - leaderboard: when answers close (if the switch is on) or when the teacher shows it.
+// The teacher's "Back to the question" (board.hold) clears it until the next highlight, close or show.
 function classScreen(cls, student, q, lesson) {
   const b = liveOf(cls).board;
-  if (b.view === 'spotlight') {
-    const answers = (b.answerIds || []).map((id) => db().answers[id]).filter((a) => a && a.classId === cls.id);
-    if (!answers.length) return null;
-    const qs = answers[0] && db().questions[answers[0].questionId];
-    return {
-      view: 'spotlight',
-      key: 'spot:' + answers.map((a) => a.id + a.submittedAt).join(','),
-      questionText: qs ? qs.text : '',
-      answers: answers.map((a) => {
-        const aq = db().questions[a.questionId];
-        const who = db().students[a.studentId];
-        return { id: a.id, text: a.text, drawing: a.drawing, mine: a.studentId === student.id,
-          choice: a.choice, choiceText: aq && a.choice != null ? aq.options[a.choice] : null,
-          name: b.showNames && who ? who.name : null };
-      }),
-    };
+  if (b.hold) return null;
+  const sections = [];
+  const keyParts = [];
+
+  if (b.view === 'results' && q && q.mode === 'choice') {
+    const mine = answersFor(q.id).find((a) => a.studentId === student.id);
+    sections.push({ type: 'results', questionText: q.text, options: q.options, tally: tallyFor(q),
+      revealed: !!q.revealed, correct: q.revealed ? q.correct : null, myChoice: mine ? mine.choice : null });
+    keyParts.push('res' + (q.revealed ? 'r' : ''));
   }
-  if (b.view === 'leaderboard') {
+
+  const starred = q ? answersFor(q.id).filter((a) => a.starred).sort((x, y) => (x.starredAt || 0) - (y.starredAt || 0)) : [];
+  if (starred.length && ['spotlight', 'leaderboard', 'results'].includes(b.view)) {
+    sections.push({ type: 'highlights', questionText: q.text, answers: starred.map((a) => {
+      const who = db().students[a.studentId];
+      return { id: a.id, text: a.text, drawing: a.drawing, mine: a.studentId === student.id,
+        choice: a.choice, choiceText: a.choice != null ? q.options[a.choice] : null,
+        name: b.showNames && who ? who.name : null };
+    }) });
+    keyParts.push('hl:' + starred.map((a) => a.id).join(','));
+  }
+
+  const showBoard = b.view === 'leaderboard' || (b.view === 'spotlight' && q && q.closed && cls.settings.autoLeaderboard);
+  if (showBoard) {
     const top = (rows) => rows.filter((r) => r.stars > 0).slice(0, 10).map((r) => ({ name: r.name, stars: r.stars, me: r.id === student.id }));
     const lessonRows = lessonLeaderboard(cls.id, lesson.id);
     const allRows = leaderboard(cls.id, 0);
@@ -171,20 +183,16 @@ function classScreen(cls, student, q, lesson) {
     const yg = yearGroupOf(cls);
     let year = null;
     if (cls.settings.showYearGroup && yg) {
-      const yRows = yearLeaderboard(yg, 0);
-      year = { name: yg, rows: yRows.filter((r) => r.stars > 0).slice(0, 10)
+      year = { name: yg, rows: yearLeaderboard(yg, 0).filter((r) => r.stars > 0).slice(0, 10)
         .map((r) => ({ name: r.name, className: r.className, stars: r.stars, me: r.id === student.id })) };
     }
-    return { view: 'leaderboard', key: 'lb:' + (q ? q.id : lesson.id),
-      lesson: top(lessonRows), all: top(allRows), year,
-      me: { lesson: meL ? meL.stars : 0, all: meA ? meA.stars : 0 } };
+    sections.push({ type: 'leaderboard', lesson: top(lessonRows), all: top(allRows), year,
+      me: { lesson: meL ? meL.stars : 0, all: meA ? meA.stars : 0 } });
+    keyParts.push('lb');
   }
-  if (b.view === 'results' && q && q.mode === 'choice') {
-    const mine = answersFor(q.id).find((a) => a.studentId === student.id);
-    return { view: 'results', key: 'res:' + q.id + (q.revealed ? ':r' : ''), questionText: q.text, options: q.options, tally: tallyFor(q),
-      revealed: !!q.revealed, correct: q.revealed ? q.correct : null, myChoice: mine ? mine.choice : null };
-  }
-  return null;
+
+  if (!sections.length) return null;
+  return { key: (q ? q.id : lesson.id) + '|' + keyParts.join('|'), sections };
 }
 
 // Stars per pupil in one lesson.
@@ -656,6 +664,37 @@ function sendPdf(res, lesson, student) {
   }
 }
 
+// ---------- closing answers and timers ----------
+// Closing answers puts the leaderboard on every iPad (unless the teacher has turned that off),
+// along with any highlighted answers.
+function setClosed(cls, q, closed, quiet) {
+  const live = liveOf(cls);
+  q.closed = closed;
+  if (closed) { clearTimer(cls.id); if (q.endsAt && q.endsAt > now()) q.endsAt = now(); }
+  else if (q.endsAt && q.endsAt <= now()) q.endsAt = null;
+  if (closed && cls.settings.autoLeaderboard) live.board = { ...live.board, view: 'leaderboard', hold: false };
+  // Reopening answers takes pupils back to answering (highlights can be shown again from the teacher screen).
+  if (!closed && ['leaderboard', 'spotlight', 'results'].includes(live.board.view)) live.board = { ...live.board, view: 'question', hold: false };
+  if (!quiet) { store.save(); broadcast(cls.id); }
+}
+const timers = new Map(); // classId -> timeout
+const GRACE_MS = 1500;    // pupils' unsent work is auto-sent just before the end; allow it to arrive
+function clearTimer(classId) { clearTimeout(timers.get(classId)); timers.delete(classId); }
+function scheduleTimer(cls, q) {
+  clearTimer(cls.id);
+  if (!q.endsAt) return;
+  timers.set(cls.id, setTimeout(() => {
+    timers.delete(cls.id);
+    const live = liveOf(cls);
+    if (live.questionId === q.id && !q.closed && q.endsAt && q.endsAt <= now()) setClosed(cls, q, true);
+  }, Math.max(0, q.endsAt - now()) + GRACE_MS));
+}
+// After a restart, pick up any timers that were running.
+for (const cls of Object.values(db().classes)) {
+  const q = cls.live && db().questions[cls.live.questionId];
+  if (q && q.endsAt && !q.closed) scheduleTimer(cls, q);
+}
+
 // ---------- sockets ----------
 // Changes every time the server starts (e.g. after an update), so open pages know to reload.
 const VERSION = String(Date.now());
@@ -698,6 +737,7 @@ io.on('connection', (socket) => {
       const q = db().questions[msg && msg.questionId];
       if (!q || q.id !== live.questionId) return ack({ error: 'That question has finished' });
       if (q.closed) return ack({ error: 'Your teacher has closed answers for this question' });
+      if (q.endsAt && now() > q.endsAt + GRACE_MS) return ack({ error: "Time's up. Answers are closed" });
       let a = answersFor(q.id).find((x) => x.studentId === s.id);
       const isNew = !a;
       if (!a) a = { id: store.id(), questionId: q.id, lessonId: q.lessonId, classId: cls.id, studentId: s.id, text: '', drawing: null, choice: null, edits: 0 };
@@ -791,13 +831,16 @@ io.on('connection', (socket) => {
     const lesson = currentLesson(cls);
     const live = liveOf(cls);
     if (live.questionId && db().questions[live.questionId]) db().questions[live.questionId].closed = true;
+    clearTimer(cls.id);
+    const timer = Math.max(0, Math.min(1800, Number(m.timer) || 0));
     const sourceItemId = typeof m.sourceItemId === 'string' ? m.sourceItemId.slice(0, 30) : null;
     const reason = mode === 'choice' && !!m.reason;
     const q = { id: store.id(), classId: cls.id, lessonId: lesson.id, text, mode, options, correct, reason, revealed: false, image,
-      createdAt: now(), closed: false, sourceItemId };
+      createdAt: now(), closed: false, sourceItemId, endsAt: timer ? now() + timer * 1000 : null };
     db().questions[q.id] = q;
     live.questionId = q.id;
-    live.board = { ...live.board, view: 'question', answerIds: [] };
+    live.board = { ...live.board, view: 'question', answerIds: [], hold: false };
+    if (q.endsAt) scheduleTimer(cls, q);
     touch(cls.id);
     ack({ ok: true });
   });
@@ -806,10 +849,24 @@ io.on('connection', (socket) => {
     const cls = own(classId);
     const q = cls && db().questions[liveOf(cls).questionId];
     if (!q) return ack({ error: 'No question is live' });
-    q.closed = !!closed;
-    // Closing answers puts the leaderboard on every iPad (unless the teacher has turned that off).
-    if (q.closed && cls.settings.autoLeaderboard) liveOf(cls).board = { ...cls.live.board, view: 'leaderboard' };
-    if (!q.closed && cls.live.board.view === 'leaderboard') cls.live.board = { ...cls.live.board, view: 'question' };
+    setClosed(cls, q, !!closed);
+    ack({ ok: true });
+  });
+
+  // Timer: { seconds } starts (or restarts) it, { add } adds time, { stop: true } stops it.
+  socket.on('timer', (m, ack = () => {}) => {
+    const cls = own(classId);
+    const q = cls && db().questions[liveOf(cls).questionId];
+    if (!q) return ack({ error: 'No question is live' });
+    if (m && m.stop) { q.endsAt = null; clearTimer(cls.id); }
+    else {
+      const add = Math.max(0, Math.min(1800, Number(m && (m.seconds || m.add)) || 0));
+      if (!add) return ack({ error: 'Choose a time' });
+      const base = m.add && q.endsAt && q.endsAt > now() ? q.endsAt : now();
+      if (q.closed) setClosed(cls, q, false, true);
+      q.endsAt = base + add * 1000;
+      scheduleTimer(cls, q);
+    }
     touch(cls.id);
     ack({ ok: true });
   });
@@ -839,6 +896,15 @@ io.on('connection', (socket) => {
     if (!a || !own(a.classId)) return ack({ error: 'Answer not found' });
     a.starred = !!m.starred;
     a.starredAt = a.starred ? now() : null;
+    // Highlighting an answer to the current question shows it on every pupil's iPad straight away.
+    const scls = db().classes[a.classId];
+    const slive = liveOf(scls);
+    if (a.questionId === slive.questionId) {
+      const ids = answersFor(a.questionId).filter((x) => x.starred).sort((x, y) => x.starredAt - y.starredAt).map((x) => x.id);
+      slive.board = { ...slive.board, answerIds: ids, hold: false };
+      if (a.starred && !['leaderboard', 'results'].includes(slive.board.view)) slive.board.view = 'spotlight';
+      if (!ids.length && slive.board.view === 'spotlight') slive.board.view = 'question';
+    }
     touch(a.classId);
     // Other classes in the same year group showing the year-group top 10 get the new star too.
     const yg = yearGroupOf(db().classes[a.classId]);
@@ -854,6 +920,7 @@ io.on('connection', (socket) => {
     const live = liveOf(cls);
     const b = { ...live.board };
     if (['join', 'question', 'results', 'spotlight', 'leaderboard', 'blank'].includes(m.view)) b.view = m.view;
+    b.hold = m.view === 'question' ? !!m.hold : (m.view ? false : !!b.hold);
     if (Array.isArray(m.answerIds)) b.answerIds = m.answerIds.filter((x) => db().answers[x] && db().answers[x].classId === cls.id).slice(0, 12);
     if (m.showNames != null) b.showNames = !!m.showNames;
     if (['today', '7', '30', 'all'].includes(m.range)) b.range = m.range;
@@ -928,6 +995,7 @@ io.on('connection', (socket) => {
     const q = db().questions[live.questionId];
     if (q) q.closed = true;
     live.questionId = null;
+    clearTimer(cls.id);
     live.locked = false;
     live.hands = {};
     live.board = { ...live.board, view: 'join', answerIds: [] };

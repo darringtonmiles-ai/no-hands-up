@@ -434,6 +434,7 @@
     els.onlineChip = h('span', { class: 'pill' });
     els.tabPanel = h('div', { class: 'tab-panel' });
     els.boardStatus = h('span', { class: 'board-status' });
+    els.endTop = h('button', { class: 'btn end-btn small', type: 'button', text: 'End lesson', title: 'Ends the lesson. Pupils can then download their lesson notes (PDF).', onclick: endLesson });
     app.replaceChildren(h('div', { class: 'live-head' },
       h('header', { class: 'tbar live' },
         h('a', { class: 'back', href: '#/', 'aria-label': 'Back to classes' }, svg(ICON.back), h('span', { text: 'Classes' })),
@@ -441,7 +442,7 @@
           h('h1', { text: snap.class.name }),
           h('span', { class: 'code-chip big', title: 'Pupils join with this code', text: snap.class.code }),
           els.onlineChip),
-        h('div', { class: 'tbar-right' }, els.boardStatus,
+        h('div', { class: 'tbar-right' }, els.boardStatus, els.endTop,
           h('button', { class: 'btn quiet small', type: 'button', text: 'Open board window', title: 'For a second screen or projector', onclick: () =>
             window.open('/board?class=' + encodeURIComponent(S.classId), 'hu-board-' + S.classId, 'width=1280,height=760') }),
           h('button', { class: 'btn quiet small', type: 'button', title: 'If this computer is on the projector', onclick: present }, svg(ICON.board, 18), 'Present'))),
@@ -462,6 +463,7 @@
     els.onlineChip.replaceChildren(h('span', { class: 'dot' + (on ? ' on' : '') }), `${on} of ${snap.students.length} online`);
     const viewNames = { join: 'the join screen', question: 'the question', results: 'the results', spotlight: 'highlighted answers', leaderboard: 'the leaderboard', blank: 'nothing' };
     const live = snap.lesson && !snap.lesson.endedAt;
+    els.endTop.hidden = !live;
     els.boardStatus.textContent = live && ['spotlight', 'leaderboard', 'results'].includes(snap.board.view)
       ? 'Pupils\u2019 iPads show ' + viewNames[snap.board.view]
       : live && snap.question ? 'Pupils\u2019 iPads show the question' : 'Pupils\u2019 iPads show the waiting screen';
@@ -469,7 +471,8 @@
   }
 
   // ----- lesson tab -----
-  const C = { text: '', mode: 'either', options: ['', '', '', ''], correct: null, reason: false, image: null };
+  const C = { text: '', mode: 'either', options: ['', '', '', ''], correct: null, reason: false, image: null, timer: 0 };
+  const TIMERS = [[0, 'No timer'], [30, '30 s'], [60, '1 min'], [120, '2 min'], [180, '3 min'], [300, '5 min']];
   function buildLessonTab() {
     // Composer (left)
     const ta = h('textarea', { class: 'input', rows: 3, maxlength: 1000, placeholder: 'Type a question, or leave blank to use the one on your slide',
@@ -478,6 +481,8 @@
     const modeBar = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Answer type' });
     const optWrap = h('div');
     const imgWrap = h('div');
+    const timerSel = h('select', { class: 'input timer-select', 'aria-label': 'Timer', onchange: () => { C.timer = Number(timerSel.value); } },
+      TIMERS.map(([v, l]) => h('option', { value: v, selected: C.timer === v, text: l })));
     const drawComposer = () => {
       modeBar.replaceChildren(...MODES.map((m) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(C.mode === m.v), text: m.label,
         onclick: () => { C.mode = m.v; drawComposer(); } })));
@@ -488,7 +493,7 @@
     };
     drawComposer();
     const ask = async () => {
-      const r = await emit('question:post', { text: C.text, mode: C.mode, options: C.options, correct: C.correct, reason: C.reason, image: C.image });
+      const r = await emit('question:post', { text: C.text, mode: C.mode, options: C.options, correct: C.correct, reason: C.reason, image: C.image, timer: C.timer });
       if (r.ok) { C.text = ''; C.image = null; C.options = ['', '', '', '']; C.correct = null; ta.value = ''; drawComposer(); S.selected.clear(); }
     };
     els.setSelect = h('select', { class: 'input', 'aria-label': 'Question set', onchange: () => { S.activeSetId = els.setSelect.value || null; refreshQueue(); } });
@@ -508,6 +513,8 @@
         h('h2', { text: 'Ask a question' }), ta,
         h('div', { class: 'field' }, h('span', { class: 'label', text: 'Pupils answer by' }), modeBar),
         optWrap, imgWrap,
+        h('label', { class: 'timer-row' }, h('span', { class: 'label', text: 'Timer' }), timerSel,
+          h('span', { class: 'muted small-print', text: 'Answers close when it ends. Used for every question you ask until you change it.' })),
         h('button', { class: 'btn big full', type: 'button', text: 'Ask the class', onclick: ask })),
       h('section', { class: 'panel' },
         h('h2', { text: 'Prepared questions' }), els.setSelect, els.queue),
@@ -547,7 +554,7 @@
       h('span', { class: 'q-num', text: String(i + 1) }),
       h('span', { class: 'q-preview', text: (it.text || 'Question on your slide') + (it.mode === 'choice' ? (it.options.every((o) => !o) ? ` (letters A\u2013${LETTERS[Math.max(1, it.options.length - 1)]})` : ' (multiple choice)') + (it.reason ? ' + reason' : '') : '') + (it.image ? ' (with image)' : '') }),
       h('button', { class: 'btn small' + (asked.has(it.id) ? ' quiet' : ''), type: 'button', text: asked.has(it.id) ? 'Ask again' : 'Ask',
-        onclick: async () => { const r = await emit('question:post', { ...it, sourceItemId: it.id }); if (r.ok) S.selected.clear(); } }))));
+        onclick: async () => { await emit('question:post', { ...it, sourceItemId: it.id, timer: C.timer }); } }))));
   }
 
   // "Next question": the next unasked question in the selected set, otherwise a new question on the slide
@@ -568,14 +575,25 @@
   async function askNext(q) {
     const plan = nextPlan(q);
     let r;
-    if (plan.item) r = await emit('question:post', { ...plan.item, sourceItemId: plan.item.id });
-    else if (q) r = await emit('question:post', { text: '', mode: q.mode, options: q.mode === 'choice' ? q.options.map(() => '') : [], correct: null, reason: !!q.reason });
+    if (plan.item) r = await emit('question:post', { ...plan.item, sourceItemId: plan.item.id, timer: C.timer });
+    else if (q) r = await emit('question:post', { text: '', mode: q.mode, options: q.mode === 'choice' ? q.options.map(() => '') : [], correct: null, reason: !!q.reason, timer: C.timer });
     if (r && r.ok) { S.selected.clear(); toast('Next question sent to pupils'); }
   }
 
+  let tOffset = 0;
+  setInterval(() => {
+    if (S.snap && S.snap.serverNow && S.snap._t !== S.snap.serverNow) { tOffset = S.snap.serverNow - Date.now(); S.snap._t = S.snap.serverNow; }
+    for (const el of document.querySelectorAll('.tcount')) {
+      const left = Number(el.dataset.ends) - (Date.now() + tOffset);
+      const secs = Math.max(0, Math.ceil(left / 1000));
+      el.textContent = left > 0 ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} left` : "Time's up";
+      el.classList.toggle('urgent', left > 0 && left <= 10000);
+    }
+  }, 250);
+
   async function endLesson() {
     if (!S.snap.lesson || S.snap.lesson.endedAt) return toast('No lesson is running');
-    if (!confirm('End the lesson? Pupils will be able to download their lesson notes.')) return;
+    if (!confirm('End the lesson now?\n\nAnswers close and every pupil\u2019s iPad shows a "Download my lesson notes" button (PDF).')) return;
     const r = await emit('lesson:end');
     if (r.ok) toast('Lesson ended. Pupils can now download their notes');
   }
@@ -637,15 +655,25 @@
         title: snap.settings.autoLeaderboard && !q.closed ? 'Pupils then see the leaderboard' : null, onclick: () => emit('question:close', !q.closed) }),
       h('button', { class: 'btn quiet small', type: 'button', text: 'Show leaderboard to class', disabled: snap.board.view === 'leaderboard',
         onclick: () => emit('board:set', { view: 'leaderboard' }) }),
-      showing ? h('button', { class: 'btn quiet small', type: 'button', text: 'Back to the question', onclick: () => emit('board:set', { view: 'question' }) }) : null);
+      showing && !snap.board.hold ? h('button', { class: 'btn quiet small', type: 'button', text: 'Back to the question', title: 'Takes pupils back to answering',
+        onclick: () => emit('board:set', { view: 'question', hold: true }) }) : null);
+    const running = q.endsAt && !q.closed;
+    const timerBar = h('div', { class: 'timer-bar' },
+      h('span', { class: 'label', text: 'Timer' }),
+      running ? h('span', { class: 'pill tcount', 'data-ends': q.endsAt }) : null,
+      ...(running
+        ? [h('button', { class: 'btn quiet small', type: 'button', text: '+30 s', onclick: () => emit('timer', { add: 30 }) }),
+          h('button', { class: 'btn quiet small', type: 'button', text: 'Stop timer', onclick: () => emit('timer', { stop: true }) })]
+        : [[30, '30 s'], [60, '1 min'], [120, '2 min']].map(([v, l]) => h('button', { class: 'btn quiet small', type: 'button', text: l,
+          title: q.closed ? 'Reopens answers with a timer' : 'Start a timer', onclick: () => emit('timer', { seconds: v }) }))));
     els.qHead.replaceChildren(h('div', { class: 'q-card-t' },
       h('div', { class: 'q-meta' },
         h('span', { class: 'pill', text: modeLabel }),
         h('span', { class: 'pill', text: `${answeredIds.size} of ${snap.students.length} answered` }),
-        q.closed ? h('span', { class: 'pill closed', text: 'Answers closed' }) : null),
+        q.closed ? h('span', { class: 'pill closed', text: q.endsAt ? "Time's up" : 'Answers closed' }) : null),
       h('p', { class: 'q-text-t' + (q.text ? '' : ' muted'), text: q.text || 'Question on your slide' }),
       q.image ? h('img', { class: 'q-thumb', src: media(q.image), alt: 'Question image' }) : null,
-      headActions));
+      headActions, timerBar));
 
     els.grid.className = q.mode === 'choice' ? 'mc-area' : 'answer-grid';
     // Multiple choice: tally + reveal
@@ -690,19 +718,21 @@
   }
 
   // Board controls for written answers: show picked answers, names on/off.
+  // Highlighted answers go straight to pupils' iPads; these controls set names and re-show them.
   function pickControls(snap) {
-    S.selected = new Set([...S.selected].filter((id) => snap.answers.some((a) => a.id === id)));
     const namesSwitch = h('input', { type: 'checkbox', role: 'switch', checked: !!snap.board.showNames, onchange: (e) => emit('board:set', { showNames: e.target.checked }) });
+    const n = snap.answers.filter((a) => a.starred).length;
+    const onIpads = n && !snap.board.hold && ['spotlight', 'leaderboard', 'results'].includes(snap.board.view);
     return [
-      h('button', { class: 'btn', type: 'button', disabled: !S.selected.size, text: S.selected.size ? `Show ${S.selected.size} to class` : 'Pick answers to show the class',
-        onclick: () => emit('board:set', { view: 'spotlight', answerIds: [...S.selected] }) }),
-      S.selected.size ? h('button', { class: 'btn quiet small', type: 'button', text: 'Clear picks', onclick: () => { S.selected.clear(); refresh(); } }) : null,
+      h('p', { class: 'muted small-print hl-note', text: n
+        ? (onIpads ? `${n} highlighted ${n === 1 ? 'answer is' : 'answers are'} showing on pupils\u2019 iPads.` : `${n} highlighted ${n === 1 ? 'answer' : 'answers'} (not showing right now).`)
+        : 'Press Highlight on an answer to show it on every pupil\u2019s iPad. It also gives that pupil a star.' }),
+      n && !onIpads ? h('button', { class: 'btn small', type: 'button', text: 'Show highlights to class', onclick: () => emit('board:set', { view: 'spotlight' }) }) : null,
       h('label', { class: 'switch-row inline' }, namesSwitch, 'Show names'),
     ].filter(Boolean);
   }
 
   function answerCard(a) {
-    const picked = S.selected.has(a.id);
     const q = S.snap && S.snap.question;
     const body = h('div', { class: 'a-body' },
       a.choice != null && q && q.options ? h('p', { class: 'a-choice' + (q.correct === a.choice ? ' right' : '') },
@@ -710,17 +740,16 @@
       a.text ? h('p', { class: 'a-text', text: a.text }) : null,
       a.drawing ? h('img', { class: 'a-img', src: media(a.drawing) + '?v=' + a.submittedAt, alt: `${a.name}'s handwritten answer`, loading: 'lazy',
         onclick: () => zoom(a) }) : null);
-    return h('article', { class: 'a-card' + (a.starred ? ' starred' : '') + (picked ? ' picked' : '') },
+    return h('article', { class: 'a-card' + (a.starred ? ' starred' : '') + '' },
       h('header', null,
         h('span', { class: 'a-name' + (a.starred ? ' hl' : ''), text: a.name }),
         h('span', { class: 'muted small-print', text: fmtTime(a.submittedAt) + (a.edits ? ', edited' : '') })),
       body,
       a.feedback ? h('p', { class: 'a-feedback', text: a.feedback }) : null,
       h('footer', null,
-        h('button', { class: 'icon-btn star', type: 'button', 'aria-pressed': String(a.starred), title: a.starred ? 'Remove star' : 'Star this answer (1 point)',
-          onclick: () => emit('answer:star', { answerId: a.id, starred: !a.starred }) }, svg(ICON.star), a.starred ? 'Starred' : 'Star'),
-        h('button', { class: 'icon-btn', type: 'button', 'aria-pressed': String(picked), title: 'Pick for the board',
-          onclick: () => { picked ? S.selected.delete(a.id) : S.selected.add(a.id); refresh(); } }, svg(ICON.board), picked ? 'Picked' : 'Pick'),
+        h('button', { class: 'icon-btn star', type: 'button', 'aria-pressed': String(a.starred),
+          title: a.starred ? 'Remove the highlight (and the star)' : 'Show this answer on every pupil\u2019s iPad and give a star',
+          onclick: () => emit('answer:star', { answerId: a.id, starred: !a.starred }) }, svg(ICON.star), a.starred ? 'Highlighted' : 'Highlight'),
         h('button', { class: 'icon-btn', type: 'button', title: 'Private comment to this pupil', onclick: (e) => feedbackPopover(e.currentTarget, a) },
           svg(ICON.comment), a.feedback ? 'Edit comment' : 'Comment')));
   }

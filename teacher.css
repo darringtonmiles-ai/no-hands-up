@@ -191,3 +191,16 @@ input[role="switch"]:checked::after { transform: translateX(18px); }
 .yg-form { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; font-size: 0.92rem; }
 .yg-input { width: 80px; min-height: 34px; padding: 0.2em 0.5em; text-transform: uppercase; }
 .seg button:disabled { opacity: 0.4; cursor: default; }
+
+/* Timer */
+.timer-row { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; }
+.timer-row .small-print { grid-column: 1 / -1; }
+.timer-select { min-height: 40px; }
+.timer-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.timer-bar .label { font-size: 0.9rem; color: var(--graphite); }
+.tcount { font-family: var(--display); font-weight: 800; font-variant-numeric: tabular-nums; border-color: var(--ink); }
+.tcount.urgent { background: var(--margin); border-color: var(--margin); color: #fff; }
+.hl-note { margin-right: auto; }
+
+.end-btn { background: var(--margin); border-color: var(--margin); color: #fff; }
+.end-btn:hover { background: #B93A3A; }

@@ -69,3 +69,5 @@ body.board { min-height: 100vh; display: grid; grid-template-rows: 1fr auto; fon
 .spot-card.has-choice:has(img):has(blockquote) { grid-template-rows: auto minmax(0, 1fr) auto auto; }
 .spot-choice { display: flex; align-items: center; gap: 0.5em; font-weight: 700; font-size: 1.15em; margin: 0; }
 .spot-choice .letter { width: 1.7em; height: 1.7em; }
+
+.bq-timer { margin-left: 1em; font-family: var(--display); font-weight: 800; color: var(--ink); font-size: 1.6em; font-variant-numeric: tabular-nums; }

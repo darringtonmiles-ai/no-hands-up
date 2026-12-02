@@ -13,7 +13,7 @@
     constructor(root, opts = {}) {
       this.root = root;
       this.onChange = opts.onChange || (() => {});
-      this.W = 1200; this.H = 900;
+      this.W = 1200; this.H = 800;
       this.strokes = []; this.redoStack = [];
       this.color = COLORS[0].value; this.size = SIZES[1].value; this.tool = 'pen';
       this.penSeen = false; this.active = null;
@@ -54,12 +54,13 @@
 
       this.stage = el('div', 'pad-stage');
       this.bgCanvas = el('canvas', 'pad-bg');
-      this.inkCanvas = el('canvas', 'pad-ink');
-      this.inkCanvas.setAttribute('aria-label', 'Writing area');
-      this.stage.append(this.bgCanvas, this.inkCanvas);
+      this.inkCanvas = el('canvas', 'pad-layer');           // finished strokes
+      this.liveCanvas = el('canvas', 'pad-ink');            // the stroke being written right now
+      this.liveCanvas.setAttribute('aria-label', 'Writing area');
+      this.stage.append(this.bgCanvas, this.inkCanvas, this.liveCanvas);
       this.root.append(bar, this.stage);
 
-      const c = this.inkCanvas;
+      const c = this.liveCanvas;
       c.addEventListener('pointerdown', (e) => this.down(e));
       c.addEventListener('pointermove', (e) => this.move(e));
       c.addEventListener('pointerup', (e) => this.up(e));
@@ -81,7 +82,7 @@
 
     setBackground(url) {
       this.bgImage = null;
-      if (!url) { this.W = 1200; this.H = 900; this.resize(); return Promise.resolve(); }
+      if (!url) { this.W = 1200; this.H = 800; this.resize(); return Promise.resolve(); }
       return loadImage(url).then((img) => {
         this.bgImage = img;
         const ratio = img.naturalWidth / img.naturalHeight;
@@ -98,14 +99,16 @@
       // Fit the pad to the width, but keep it short enough that the Send button stays on screen.
       const avail = this.root.clientWidth;
       if (!avail) return;
-      const maxH = Math.max(300, window.innerHeight * 0.56);
+      const maxH = Math.max(320, window.innerHeight * 0.74);
       const w = Math.round(Math.min(avail, maxH * this.W / this.H));
       const h = Math.round(w * this.H / this.W);
       if (this.stage.style.width !== w + 'px') this.stage.style.width = w + 'px';
       this.stage.style.height = h + 'px';
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      for (const cv of [this.bgCanvas, this.inkCanvas]) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
-      this.scale = (w * dpr) / this.W;
+      const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+      if (this.inkCanvas.width === cw && this.inkCanvas.height === ch) return; // nothing changed
+      for (const cv of [this.bgCanvas, this.inkCanvas, this.liveCanvas]) { cv.width = cw; cv.height = ch; }
+      this.scale = cw / this.W;
       this.drawBg(this.bgCanvas.getContext('2d'), this.scale);
       this.render();
     }
@@ -128,41 +131,91 @@
       }
     }
 
+    // Full redraw of finished strokes. Only needed after resize, undo, redo, clear or loading.
     render(ctx = this.inkCanvas.getContext('2d'), scale = this.scale) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
       if (this.baseImage) ctx.drawImage(this.baseImage, 0, 0, this.W, this.H);
       for (const s of this.strokes) drawStroke(ctx, s);
-      if (this.active) drawStroke(ctx, this.active);
     }
 
-    point(e) {
-      const r = this.inkCanvas.getBoundingClientRect();
-      const p = e.pointerType === 'pen' ? (e.pressure || 0.5) : e.pointerType === 'touch' ? 0.55 : 0.5;
+    liveCtx() {
+      const ctx = this.liveCanvas.getContext('2d');
+      ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
+      return ctx;
+    }
+    inkCtx() {
+      const ctx = this.inkCanvas.getContext('2d');
+      ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
+      return ctx;
+    }
+    clearLive() {
+      const ctx = this.liveCanvas.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    }
+
+    raw(e) {
+      const r = this.rect || this.liveCanvas.getBoundingClientRect();
+      const p = e.pointerType === 'pen' ? (e.pressure || 0.5) : 0.5;
       return [(e.clientX - r.left) * this.W / r.width, (e.clientY - r.top) * this.H / r.height, p];
     }
+    // Smoothing: each new point moves part of the way towards the pen (removes jitter),
+    // and pressure changes gradually, so line thickness does not jump.
+    addPoint(raw, final) {
+      const s = this.active, pts = s.pts;
+      const last = pts[pts.length - 1];
+      const k = final ? 1 : 0.55;
+      const x = last[0] + (raw[0] - last[0]) * k;
+      const y = last[1] + (raw[1] - last[1]) * k;
+      const p = last[2] + (raw[2] - last[2]) * 0.35;
+      if (!final && Math.hypot(x - last[0], y - last[1]) < 0.5) return false;
+      pts.push([round1(x), round1(y), Math.round(p * 100) / 100]);
+      return true;
+    }
+    // Draw only the newest piece of the stroke: instant, however much is already on the page.
+    drawLatest() {
+      const s = this.active, n = s.pts.length;
+      if (n < 2) return;
+      const ctx = s.tool === 'eraser' ? this.inkCtx() : this.liveCtx();
+      drawSegment(ctx, s, n - 1);
+    }
+
     down(e) {
       if (e.pointerType === 'pen') this.penSeen = true;
       if (this.penSeen && e.pointerType === 'touch') return; // palm rejection once a Pencil is used
       if (this.active) return;
       e.preventDefault();
-      this.inkCanvas.setPointerCapture(e.pointerId);
+      this.liveCanvas.setPointerCapture(e.pointerId);
       this.pid = e.pointerId;
+      this.rect = this.liveCanvas.getBoundingClientRect();
+      const first = this.raw(e);
+      first[0] = round1(first[0]); first[1] = round1(first[1]);
       this.active = { tool: this.tool, color: this.color, size: this.tool === 'eraser' ? this.size * 4 : this.size,
-        pressure: e.pointerType === 'pen', pts: [this.point(e)] };
-      this.render();
+        pressure: e.pointerType === 'pen', pts: [first] };
+      const ctx = this.tool === 'eraser' ? this.inkCtx() : this.liveCtx();
+      drawDot(ctx, this.active);
     }
     move(e) {
       if (!this.active || e.pointerId !== this.pid) return;
-      const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-      for (const ce of (evs.length ? evs : [e])) this.active.pts.push(this.point(ce));
-      if (!this.raf) this.raf = requestAnimationFrame(() => { this.raf = null; this.render(); });
+      e.preventDefault();
+      const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
+      for (const ce of (evs.length ? evs : [e])) {
+        if (this.addPoint(this.raw(ce))) this.drawLatest();
+      }
     }
     up(e) {
       if (!this.active || e.pointerId !== this.pid) return;
-      this.strokes.push(this.active); this.active = null; this.redoStack = [];
-      this.render(); this.syncBar(); this.onChange();
+      // finish exactly where the pen lifted
+      if (this.addPoint(this.raw(e), true)) this.drawLatest();
+      const s = this.active;
+      this.active = null; this.rect = null;
+      this.strokes.push(s); this.redoStack = [];
+      if (s.tool !== 'eraser') drawStroke(this.inkCtx(), s); // move the finished stroke onto the page
+      else drawTail(this.inkCtx(), s);
+      this.clearLive();
+      this.syncBar(); this.onChange();
     }
     undo() { if (this.strokes.length) { this.redoStack.push(this.strokes.pop()); this.render(); this.syncBar(); this.onChange(); } }
     redo() { if (this.redoStack.length) { this.strokes.push(this.redoStack.pop()); this.render(); this.syncBar(); this.onChange(); } }
@@ -184,35 +237,46 @@
     }
   }
 
-  function drawStroke(ctx, s) {
-    const pts = s.pts;
-    ctx.save();
+  const round1 = (v) => Math.round(v * 10) / 10;
+  const widthAt = (s, p) => (s.pressure ? s.size * (0.3 + p * 1.15) : s.size);
+
+  function setStyle(ctx, s) {
     ctx.globalCompositeOperation = s.tool === 'eraser' ? 'destination-out' : 'source-over';
     ctx.strokeStyle = ctx.fillStyle = s.color;
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    const width = (p) => s.pressure ? s.size * (0.35 + p * 1.1) : s.size;
-    if (pts.length === 1) {
-      ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], width(pts[0][2]) / 2, 0, Math.PI * 2); ctx.fill();
-    } else if (!s.pressure) {
-      ctx.lineWidth = s.size;
-      ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
-      for (let i = 1; i < pts.length - 1; i++) {
-        const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
-        ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
-      }
-      const l = pts[pts.length - 1]; ctx.lineTo(l[0], l[1]);
-      ctx.stroke();
-    } else {
-      // pressure: vary width segment by segment
-      let px = pts[0][0], py = pts[0][1];
-      for (let i = 1; i < pts.length; i++) {
-        const mx = (pts[i - 1][0] + pts[i][0]) / 2, my = (pts[i - 1][1] + pts[i][1]) / 2;
-        ctx.lineWidth = width(pts[i][2]);
-        ctx.beginPath(); ctx.moveTo(px, py); ctx.quadraticCurveTo(pts[i - 1][0], pts[i - 1][1], mx, my); ctx.stroke();
-        px = mx; py = my;
-      }
-    }
+  }
+  function drawDot(ctx, s) {
+    const p = s.pts[0];
+    ctx.save(); setStyle(ctx, s);
+    ctx.beginPath(); ctx.arc(p[0], p[1], widthAt(s, p[2]) / 2, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
+  }
+  // One smooth piece of a stroke: a curve from the midpoint before point i-1 to the midpoint after it.
+  // The last piece runs to the final point. Drawing piece by piece gives the same result as drawing
+  // the whole stroke at once, which is what makes live drawing fast.
+  function drawSegment(ctx, s, i) {
+    const pts = s.pts, a = pts[i - 1], b = pts[i];
+    const start = i >= 2 ? [(pts[i - 2][0] + a[0]) / 2, (pts[i - 2][1] + a[1]) / 2] : [a[0], a[1]];
+    const end = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    ctx.save(); setStyle(ctx, s);
+    ctx.lineWidth = widthAt(s, (a[2] + b[2]) / 2);
+    ctx.beginPath(); ctx.moveTo(start[0], start[1]); ctx.quadraticCurveTo(a[0], a[1], end[0], end[1]); ctx.stroke();
+    ctx.restore();
+  }
+  function drawTail(ctx, s) {
+    const pts = s.pts, n = pts.length;
+    if (n < 2) return;
+    const a = pts[n - 2], b = pts[n - 1];
+    ctx.save(); setStyle(ctx, s);
+    ctx.lineWidth = widthAt(s, b[2]);
+    ctx.beginPath(); ctx.moveTo((a[0] + b[0]) / 2, (a[1] + b[1]) / 2); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    ctx.restore();
+  }
+  function drawStroke(ctx, s) {
+    if (!s.pts || !s.pts.length) return;
+    drawDot(ctx, s);
+    for (let i = 1; i < s.pts.length; i++) drawSegment(ctx, s, i);
+    drawTail(ctx, s);
   }
 
   function el(tag, cls) { const e = document.createElement(tag); if (cls) e.className = cls; return e; }

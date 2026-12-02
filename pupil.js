@@ -10,7 +10,8 @@
   let lastStarred = false;
   let lastFeedback = '';
   let saveTimer = null;
-  let picked = null;       // option chosen on a "multiple choice + reason" question, not yet sent
+  let picked = null;
+  let dirty = false;       // pupil has changed their answer since last sending it       // option chosen on a "multiple choice + reason" question, not yet sent
   // How the pupil writes for a question: 'text', 'draw', 'either', or null (plain multiple choice).
   const writeMode = (q) => (q.mode === 'choice' ? (q.reason ? 'either' : null) : q.mode);
 
@@ -145,6 +146,7 @@
 
   function render(s) {
     state = s;
+    if (s.serverNow) clockOffset = s.serverNow - Date.now();
     $('who').hidden = false;
     $('who').textContent = `${s.student.name}, ${s.class.name}`;
 
@@ -197,92 +199,122 @@
     body.textContent = '';
     const canAnswer = s.question && !s.question.closed && !s.locked;
     $('backToAnswer').hidden = !canAnswer;
+    const types = scr.sections.map((x) => x.type);
+    $('csTitle').textContent = types[0] === 'results' ? 'Results'
+      : types[0] === 'highlights' ? (scr.sections[0].answers.length === 1 ? 'Highlighted answer' : 'Highlighted answers') : 'Leaderboard';
+    const qText = (scr.sections.find((x) => x.questionText) || {}).questionText || '';
+    $('csSub').textContent = qText;
+    $('csSub').hidden = !qText;
 
-    if (scr.view === 'spotlight') {
-      $('csTitle').textContent = scr.answers.length === 1 ? 'Highlighted answer' : 'Highlighted answers';
-      $('csSub').textContent = scr.questionText || '';
-      $('csSub').hidden = !scr.questionText;
-      const grid = el('div', 'cs-grid n' + Math.min(scr.answers.length, 4));
-      scr.answers.forEach((a, i) => {
-        const card = el('figure', 'cs-card' + (a.mine ? ' mine' : ''));
-        if (a.choiceText != null) {
-          const c = el('p', 'cs-choice');
-          c.append(el('span', 'letter', LETTERS[a.choice]), el('span', null, a.choiceText));
-          card.append(c);
-        }
-        if (a.text) card.append(el('blockquote', 'cs-text', a.text));
-        if (a.drawing) {
-          const img = el('img', 'cs-img');
-          img.src = '/media/' + encodeURIComponent(a.drawing);
-          img.alt = 'Handwritten answer';
-          card.append(img);
-        }
-        const cap = el('figcaption');
-        if (a.mine) cap.append(el('span', 'hl', 'Your answer'));
-        else cap.textContent = a.name || (scr.answers.length > 1 ? `Answer ${i + 1}` : '');
-        card.append(cap);
-        grid.append(card);
-      });
-      body.append(grid);
-      if (isNew && scr.answers.some((a) => a.mine)) toast('Your answer is being shown to the class', 'star');
-      return;
-    }
-
-    if (scr.view === 'leaderboard') {
-      $('csTitle').textContent = 'Leaderboard';
-      $('csSub').textContent = 'Stars for answers your teacher highlighted';
-      $('csSub').hidden = false;
-      const cols = el('div', 'lb-cols');
-      const columns = [['This lesson', scr.lesson], ['All time', scr.all]];
-      if (scr.year) columns.push([`${scr.year.name} year group, all time`, scr.year.rows]);
-      if (scr.year) cols.classList.add('three');
-      for (const [title, rows] of columns) {
-        const col = el('section', 'lb-col');
-        col.append(el('h2', null, title));
-        if (!rows.length) col.append(el('p', 'muted', 'No stars yet.'));
-        else {
-          const max = Math.max(...rows.map((r) => r.stars));
-          const ol = el('ol', 'lb-list');
-          rows.forEach((r, i) => {
-            const li = el('li', r.me ? 'me' : null);
-            const rank = rows.findIndex((x) => x.stars === r.stars) + 1;
-            const nm = el('span', 'lb-name', r.me ? `${r.name} (you)` : r.name);
-            if (r.className) nm.append(el('span', 'lb-class', ' ' + r.className));
-            li.append(el('span', 'lb-rank', String(rank)), nm);
-            const bar = el('span', 'lb-bar'); const fill = el('span'); fill.style.width = (r.stars / max) * 100 + '%'; bar.append(fill);
-            li.append(bar, el('span', 'lb-stars', String(r.stars)));
-            ol.append(li);
-          });
-          col.append(ol);
-        }
-        cols.append(col);
+    for (const sec of scr.sections) {
+      const wrap = el('section', 'cs-section cs-' + sec.type);
+      if (sec !== scr.sections[0]) {
+        wrap.append(el('h2', 'cs-section-title', sec.type === 'leaderboard' ? 'Leaderboard'
+          : sec.type === 'highlights' ? (sec.answers.length === 1 ? 'Highlighted answer' : 'Highlighted answers') : 'Results'));
       }
-      body.append(cols);
-      const me = el('p', 'lb-me');
-      me.textContent = `You have ${scr.me.lesson} ${scr.me.lesson === 1 ? 'star' : 'stars'} this lesson and ${scr.me.all} in total.`;
-      body.append(me);
-      return;
+      if (sec.type === 'highlights') wrap.append(highlightsView(sec));
+      if (sec.type === 'results') wrap.append(resultsView(sec));
+      if (sec.type === 'leaderboard') wrap.append(leaderboardView(sec));
+      body.append(wrap);
+      if (sec.type === 'highlights' && isNew && sec.answers.some((a) => a.mine)) toast('Your answer is being shown to the class', 'star');
     }
+  }
 
-    if (scr.view === 'results') {
-      $('csTitle').textContent = 'Results';
-      $('csSub').textContent = scr.questionText || '';
-      $('csSub').hidden = !scr.questionText;
-      const total = scr.tally.reduce((a, b) => a + b, 0);
-      const max = Math.max(1, ...scr.tally);
-      const bars = el('div', 'cs-bars');
-      scr.options.forEach((o, i) => {
-        const right = scr.revealed && scr.correct === i;
-        const row = el('div', 'cs-bar-row' + (right ? ' right' : '') + (scr.revealed && !right ? ' dim' : ''));
-        row.append(el('span', 'letter', LETTERS[i]), el('span', 'cs-bar-label', (o || '') + (scr.myChoice === i ? (o ? ' (your answer)' : 'Your answer') : '')));
-        const bar = el('span', 'cs-bar'); const fill = el('span'); fill.style.width = (scr.tally[i] / max) * 100 + '%'; bar.append(fill);
-        row.append(bar, el('span', 'cs-bar-n', total ? Math.round((scr.tally[i] / total) * 100) + '%' : '0%'));
-        bars.append(row);
-      });
-      body.append(bars);
-      if (scr.revealed && scr.myChoice != null) {
-        body.append(el('p', 'lb-me', scr.myChoice === scr.correct ? 'You got it right.' : `The answer was ${LETTERS[scr.correct]}.`));
+  function highlightsView(sec) {
+    const grid = el('div', 'cs-grid n' + Math.min(sec.answers.length, 4));
+    sec.answers.forEach((a, i) => {
+      const card = el('figure', 'cs-card' + (a.mine ? ' mine' : ''));
+      if (a.choice != null) {
+        const c = el('p', 'cs-choice');
+        c.append(el('span', 'letter', LETTERS[a.choice]), el('span', null, a.choiceText || ''));
+        card.append(c);
       }
+      if (a.text) card.append(el('blockquote', 'cs-text', a.text));
+      if (a.drawing) {
+        const img = el('img', 'cs-img');
+        img.src = '/media/' + encodeURIComponent(a.drawing);
+        img.alt = 'Handwritten answer';
+        card.append(img);
+      }
+      const cap = el('figcaption');
+      if (a.mine) cap.append(el('span', 'hl', 'Your answer'));
+      else cap.textContent = a.name || (sec.answers.length > 1 ? `Answer ${i + 1}` : '');
+      card.append(cap);
+      grid.append(card);
+    });
+    return grid;
+  }
+
+  function leaderboardView(sec) {
+    const frag = el('div', 'cs-lb');
+    const cols = el('div', 'lb-cols' + (sec.year ? ' three' : ''));
+    const columns = [['This lesson', sec.lesson], ['All time', sec.all]];
+    if (sec.year) columns.push([`${sec.year.name} year group, all time`, sec.year.rows]);
+    for (const [title, rows] of columns) {
+      const col = el('section', 'lb-col');
+      col.append(el('h3', null, title));
+      if (!rows.length) col.append(el('p', 'muted', 'No stars yet.'));
+      else {
+        const max = Math.max(...rows.map((r) => r.stars));
+        const ol = el('ol', 'lb-list');
+        rows.forEach((r) => {
+          const li = el('li', r.me ? 'me' : null);
+          const rank = rows.findIndex((x) => x.stars === r.stars) + 1;
+          const nm = el('span', 'lb-name', r.me ? `${r.name} (you)` : r.name);
+          if (r.className) nm.append(el('span', 'lb-class', ' ' + r.className));
+          li.append(el('span', 'lb-rank', String(rank)), nm);
+          const bar = el('span', 'lb-bar'); const fill = el('span'); fill.style.width = (r.stars / max) * 100 + '%'; bar.append(fill);
+          li.append(bar, el('span', 'lb-stars', String(r.stars)));
+          ol.append(li);
+        });
+        col.append(ol);
+      }
+      cols.append(col);
+    }
+    frag.append(cols);
+    frag.append(el('p', 'lb-me', `You have ${sec.me.lesson} ${sec.me.lesson === 1 ? 'star' : 'stars'} this lesson and ${sec.me.all} in total.`));
+    return frag;
+  }
+
+  function resultsView(sec) {
+    const frag = el('div');
+    const total = sec.tally.reduce((a, b) => a + b, 0);
+    const max = Math.max(1, ...sec.tally);
+    const bars = el('div', 'cs-bars');
+    sec.options.forEach((o, i) => {
+      const right = sec.revealed && sec.correct === i;
+      const row = el('div', 'cs-bar-row' + (right ? ' right' : '') + (sec.revealed && !right ? ' dim' : ''));
+      row.append(el('span', 'letter', LETTERS[i]), el('span', 'cs-bar-label', (o || '') + (sec.myChoice === i ? (o ? ' (your answer)' : 'Your answer') : '')));
+      const bar = el('span', 'cs-bar'); const fill = el('span'); fill.style.width = (sec.tally[i] / max) * 100 + '%'; bar.append(fill);
+      row.append(bar, el('span', 'cs-bar-n', total ? Math.round((sec.tally[i] / total) * 100) + '%' : '0%'));
+      bars.append(row);
+    });
+    frag.append(bars);
+    if (sec.revealed && sec.myChoice != null) {
+      frag.append(el('p', 'lb-me', sec.myChoice === sec.correct ? 'You got it right.' : `The answer was ${LETTERS[sec.correct]}.`));
+    }
+    return frag;
+  }
+
+  // ---------- timer ----------
+  // The server sends its clock with every update, so the countdown is right even if the iPad's clock is off.
+  let clockOffset = 0;
+  let autoSentFor = null;
+  setInterval(tickTimer, 250);
+  function tickTimer() {
+    const q = state && state.question;
+    const box = $('qTimer');
+    if (!q || !q.endsAt) { box.hidden = true; return; }
+    const left = q.endsAt - (Date.now() + clockOffset);
+    box.hidden = false;
+    const secs = Math.max(0, Math.ceil(left / 1000));
+    $('qTimerText').textContent = left <= 0 ? "Time's up" : `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+    box.classList.toggle('urgent', left > 0 && left <= 10000);
+    box.classList.toggle('done', left <= 0);
+    // Send unsent work just before time runs out.
+    if (left <= 700 && left > -1000 && dirty && !q.closed && autoSentFor !== q.id) {
+      autoSentFor = q.id;
+      sendAnswer(true);
     }
   }
 
@@ -295,6 +327,7 @@
   function renderWaiting(s) {
     const ended = s.lesson && s.lesson.ended;
     $('waitTitle').textContent = ended ? 'Lesson finished' : `You're in, ${s.student.name.split(' ')[0]}`;
+    $('waiting').classList.toggle('is-ended', !!ended);
     $('waitText').textContent = ended ? '' : 'Your teacher’s question will appear here.';
     $('waitText').hidden = !!ended;
     $('ended').hidden = !ended;
@@ -345,6 +378,7 @@
   function buildQuestion(q, mine) {
     qid = q.id;
     sentOnce = !!mine;
+    dirty = false;
     lastStarred = !!(mine && mine.starred);
     lastFeedback = (mine && mine.feedback) || '';
 
@@ -431,6 +465,7 @@
   $('answerText').addEventListener('input', () => { saveDraft(); markChanged(); });
 
   function markChanged() {
+    dirty = true;
     if (sentOnce && state && state.question && !state.question.closed) {
       $('sendStatus').textContent = 'You have changed your answer. Send it again to update it.';
       $('sendBtn').textContent = 'Update answer';
@@ -496,12 +531,14 @@
     });
   }
 
-  $('sendBtn').addEventListener('click', () => {
+  $('sendBtn').addEventListener('click', () => sendAnswer(false));
+  // auto = sent by the timer just before time runs out (no "empty answer" messages).
+  function sendAnswer(auto) {
     const q = state && state.question;
     if (!q || !socket) return;
     const payload = { questionId: q.id };
     if (q.mode === 'choice') {
-      if (picked == null) { toast('Tap an answer first'); return; }
+      if (picked == null) { if (!auto) toast('Tap an answer first'); return; }
       payload.choice = picked;
     }
     if (q.mode !== 'draw') payload.text = $('answerText').value;
@@ -510,6 +547,7 @@
       else if (state.myAnswer && state.myAnswer.drawing) payload.clearDrawing = true;
     }
     if (!payload.drawing && !(payload.text || '').trim()) {
+      if (auto) return;
       toast(q.mode === 'draw' ? 'Write your answer first' : q.mode === 'choice' ? 'Now explain why you chose it' : 'Your answer is empty');
       return;
     }
@@ -521,10 +559,12 @@
       if (err) { btn.textContent = 'Send answer'; toast('Not sent. Check the Wi-Fi and try again'); return; }
       if (r && r.error) { btn.textContent = 'Send answer'; toast(r.error); return; }
       sentOnce = true;
-      $('sendStatus').textContent = `Sent at ${fmtTime(Date.now())}. You can change it until your teacher closes answers.`;
+      dirty = false;
+      $('sendStatus').textContent = auto ? `Time's up. Your answer was sent automatically.`
+        : `Sent at ${fmtTime(Date.now())}. You can change it until your teacher closes answers.`;
       btn.textContent = 'Update answer';
     });
-  });
+  }
 
   start();
 })();

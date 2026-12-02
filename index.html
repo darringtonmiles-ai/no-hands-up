@@ -71,8 +71,9 @@
     <h1 id="waitTitle">You're in</h1>
     <p id="waitText" class="muted">Your teacher's question will appear here.</p>
     <div id="ended" class="ended" hidden>
-      <p>That's the end of the lesson. Your notes have your answers and the class answers your teacher highlighted.</p>
-      <a id="notesBtn" class="btn big" href="#" download>Download my lesson notes</a>
+      <p>That's the end of the lesson. Your notes have every question, your answers, your teacher's comments and the highlighted answers.</p>
+      <a id="notesBtn" class="btn big" href="#" download>Download my lesson notes (PDF)</a>
+      <p class="muted small-print">On an iPad, open the PDF and use the share button to save it to Files or send it to Notability.</p>
     </div>
     <div id="past" class="past" hidden>
       <h2>Earlier lessons</h2>
@@ -83,6 +84,7 @@
   <!-- Question -->
   <section id="question" class="screen" hidden>
     <div class="q-card">
+      <div id="qTimer" class="q-timer" hidden role="timer" aria-live="off"><span id="qTimerText"></span></div>
       <p id="qText" class="q-text"></p>
       <img id="qImage" class="q-image" alt="Image for this question" hidden>
     </div>
