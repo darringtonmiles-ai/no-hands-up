@@ -204,3 +204,13 @@ input[role="switch"]:checked::after { transform: translateX(18px); }
 
 .end-btn { background: var(--margin); border-color: var(--margin); color: #fff; }
 .end-btn:hover { background: #B93A3A; }
+
+/* Homework feedback */
+.fb-panel { display: grid; gap: 12px; margin-top: 18px; padding-top: 18px; border-top: 1.5px solid var(--rule); justify-items: start; }
+.fb-panel .set-list { width: 100%; }
+.fb-select { min-height: 40px; min-width: 190px; max-width: 260px; padding: 0.3em 0.6em; }
+.fb-table td { vertical-align: middle; }
+.fb-status { font-weight: 700; }
+.fb-status.done { color: var(--ok); }
+.fb-warn { background: #FFF7D1; border: 1.5px solid #E8D27A; border-radius: var(--radius); padding: 12px 14px; font-weight: 700; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

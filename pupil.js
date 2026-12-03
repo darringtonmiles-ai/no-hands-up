@@ -16,8 +16,30 @@
   const writeMode = (q) => (q.mode === 'choice' ? (q.reason ? 'either' : null) : q.mode);
 
   // ---------- screens ----------
+  // The lesson screen that should show (join / waiting / question / classScreen), and the pupil's tab.
+  let lessonScreen = 'join';
+  let ptab = 'lesson';
   function show(id) {
-    for (const s of ['join', 'waiting', 'question', 'classScreen']) $(s).hidden = s !== id;
+    lessonScreen = id;
+    applyTab();
+  }
+  function applyTab() {
+    const joined = lessonScreen !== 'join';
+    $('pupilTabs').hidden = !joined;
+    const tab = joined ? ptab : 'lesson';
+    for (const s of ['join', 'waiting', 'question', 'classScreen']) $(s).hidden = tab !== 'lesson' || s !== lessonScreen;
+    $('feedbackTab').hidden = tab !== 'feedback';
+    $('docsTab').hidden = tab !== 'docs';
+    for (const b of $('pupilTabs').querySelectorAll('button')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+  }
+  function setPupilTab(t) {
+    if (t === ptab) { if (t === 'feedback') { fbOpen = null; loadFeedback(); } return; }
+    ptab = t;
+    applyTab();
+    window.scrollTo(0, 0);
+    if (t === 'feedback') loadFeedback();
+    if (t === 'docs') loadDocs();
+    if (t === 'lesson' && pad) requestAnimationFrame(() => pad.resize());
   }
   function toast(text, kind) {
     const t = document.createElement('div');
@@ -140,6 +162,8 @@
     socket.on('removed', () => showJoin('Your teacher removed you from this class.'));
     socket.on('signedOut', () => showJoin('Your teacher has signed you out. Join again with the code.'));
     socket.on('lessonEnded', () => toast('The lesson has finished. Your notes are ready'));
+    socket.on('feedback', () => { refreshBadge(true); if (ptab === 'feedback' && !fbOpen) loadFeedback(); });
+    refreshBadge(false);
     socket.on('disconnect', () => { $('sendStatus').textContent = 'Reconnecting…'; });
     socket.on('connect', () => { if (state) $('sendStatus').textContent = ''; });
   }
@@ -159,6 +183,11 @@
     $('handBtn').setAttribute('aria-pressed', String(!!s.handUp));
     $('handLabel').textContent = s.handUp ? 'Hand up. Tap to lower' : "I'm stuck";
 
+    // A new question from the teacher brings the pupil back to the Lesson tab.
+    if (s.question && s.question.id !== lastAsked) {
+      if (lastAsked !== undefined && ptab !== 'lesson') { ptab = 'lesson'; toast('Your teacher has asked a question'); }
+      lastAsked = s.question.id;
+    } else if (!s.question && lastAsked === undefined) lastAsked = null;
     if (!s.question) {
       qid = null; pad = null;
       renderWaiting(s);
@@ -178,6 +207,7 @@
     }
   }
 
+  let lastAsked;   // undefined until the first state arrives
   let dismissedKey = null;
   let shownKey = null;
   $('backToAnswer').addEventListener('click', () => {
@@ -333,34 +363,15 @@
     $('ended').hidden = !ended;
     if (ended) $('notesBtn').href = `/api/me/lessons/${encodeURIComponent(s.lesson.id)}/notes.pdf`;
     const key = (s.lesson ? s.lesson.id + ended : 'none');
-    if (key !== pastKey) { pastKey = key; loadPast(ended ? s.lesson.id : null); }
-  }
-  let pastKey = null;
-  async function loadPast(skipId) {
-    const list = await fetch('/api/me/lessons').then((r) => (r.ok ? r.json() : [])).catch(() => []);
-    const rows = list.filter((l) => l.endedAt && l.id !== skipId);
-    $('past').hidden = !rows.length;
-    const ul = $('pastList');
-    ul.textContent = '';
-    for (const l of rows.slice(0, 20)) {
-      const li = document.createElement('li');
-      const info = document.createElement('div');
-      const t = document.createElement('strong');
-      t.textContent = l.title || fmtDate(l.startedAt);
-      const meta = document.createElement('div');
-      meta.className = 'meta';
-      meta.textContent = `${l.title ? fmtDate(l.startedAt) + '. ' : ''}You answered ${l.answered} of ${l.questions}` +
-        (l.stars ? `, ${l.stars} highlighted` : '');
-      info.append(t, meta);
-      const a = document.createElement('a');
-      a.className = 'btn quiet small';
-      a.href = `/api/me/lessons/${encodeURIComponent(l.id)}/notes.pdf`;
-      a.setAttribute('download', '');
-      a.textContent = 'Download notes';
-      li.append(info, a);
-      ul.append(li);
+    if (key !== pastKey) {
+      pastKey = key;
+      fetch('/api/me/lessons').then((r) => (r.ok ? r.json() : [])).catch(() => [])
+        .then((list) => { $('toDocs').hidden = !list.some((l) => l.endedAt && (!ended || l.id !== s.lesson.id)); });
     }
   }
+  let pastKey = null;
+  $('toDocs').addEventListener('click', () => setPupilTab('docs'));
+  $('pupilTabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-tab]'); if (b) setPupilTab(b.dataset.tab); });
 
   // ---------- question ----------
   function draftKey(id) { return 'hu:draft:' + id; }
@@ -564,6 +575,242 @@
         : `Sent at ${fmtTime(Date.now())}. You can change it until your teacher closes answers.`;
       btn.textContent = 'Update answer';
     });
+  }
+
+
+  // ---------- homework feedback (Feedback tab) ----------
+  // Part 1: scores and the questions to redo. Each new answer is saved as soon as it is tapped,
+  // so a pupil can stop and carry on later. Part 2 only arrives from the server after "Done".
+  let fbOpen = null;      // id of the feedback being viewed, or null for the list
+  const getJson = async (url) => {
+    const r = await fetch(url);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not load this. Check the Wi-Fi and try again');
+    return j;
+  };
+  const scoreCards = (scores, extra) => {
+    const wrap = el('div', 'fb-scores');
+    for (const sc of scores) {
+      const c = el('div', 'fb-score');
+      const n = el('div', 'n', String(sc.score));
+      n.append(el('small', null, ` / ${sc.total}`));
+      c.append(el('div', 't', sc.title), n, el('div', 'r', extra ? 'first attempt' : `${sc.total - sc.score} to redo`));
+      wrap.append(c);
+    }
+    if (extra) wrap.append(extra);
+    return wrap;
+  };
+
+  async function refreshBadge(announce) {
+    const list = await getJson('/api/me/feedback').catch(() => null);
+    if (!list) return;
+    const todo = list.filter((f) => !f.done).length;
+    $('fbBadge').hidden = !todo;
+    $('fbBadge').textContent = String(todo);
+    if (announce && todo) toast('You have homework feedback to look at', 'star');
+  }
+
+  async function loadFeedback() {
+    if (fbOpen) return openFeedback(fbOpen);
+    const box = $('feedbackTab');
+    let list;
+    try { list = await getJson('/api/me/feedback'); } catch (x) { box.replaceChildren(el('p', 'error', x.message)); return; }
+    const head = el('div', 'fb-head');
+    head.append(el('h1', null, 'Homework feedback'));
+    box.replaceChildren(head);
+    if (!list.length) { box.append(el('p', 'muted', 'Nothing here yet. When your teacher marks your homework, your feedback appears here.')); return; }
+    const ul = el('ul', 'fb-list');
+    for (const f of list) {
+      const li = el('li');
+      const info = el('div');
+      info.append(el('strong', null, f.title));
+      const status = f.done ? `Finished. ${f.retryRight} of ${f.total} right on your second try`
+        : f.answered ? `In progress: ${f.answered} of ${f.total} questions redone`
+        : `${f.total} ${f.total === 1 ? 'question' : 'questions'} to redo`;
+      info.append(el('div', 'meta', `${f.scores.map((s) => `${s.title} ${s.score}/${s.total}`).join(' · ')}`), el('div', 'meta', status));
+      const b = el('button', 'btn' + (f.done ? ' quiet' : ''), f.done ? 'Read feedback' : f.answered ? 'Carry on' : 'Start');
+      b.type = 'button';
+      b.onclick = () => { fbOpen = f.id; openFeedback(f.id); window.scrollTo(0, 0); };
+      li.append(info, b);
+      ul.append(li);
+    }
+    box.append(ul);
+  }
+
+  async function openFeedback(id) {
+    const box = $('feedbackTab');
+    let f;
+    try { f = await getJson('/api/me/feedback/' + encodeURIComponent(id)); }
+    catch (x) { fbOpen = null; box.replaceChildren(el('p', 'error', x.message)); return; }
+    if (f.done) return renderFbPart2(f);
+    renderFbPart1(f);
+  }
+
+  function backToList() {
+    const b = el('button', 'linkish fb-back', '‹ All feedback');
+    b.type = 'button';
+    b.onclick = () => { fbOpen = null; loadFeedback(); window.scrollTo(0, 0); };
+    return b;
+  }
+
+  function renderFbPart1(f) {
+    const box = $('feedbackTab');
+    const retry = Object.fromEntries(f.redo.filter((r) => r.retry).map((r) => [r.q, r.retry]));
+    const total = f.redo.length;
+    const head = el('div', 'fb-head');
+    head.append(backToList(), el('h1', null, f.title));
+    const lead = el('p', 'fb-lead');
+    lead.append('Have another go at the ', el('b', null, `${total} ${total === 1 ? 'question' : 'questions'}`),
+      ' you got wrong. Read each question again and tap a new answer. When you have done them all, press ', el('b', null, 'Done'),
+      ' to see the correct answers and your feedback. Your answers are saved as you go.');
+    box.replaceChildren(head, scoreCards(f.scores), lead);
+
+    const count = el('span', 'left');
+    const done = el('button', 'btn big', 'Done'); done.type = 'button';
+    const update = () => {
+      const n = Object.keys(retry).length;
+      count.textContent = n === total ? 'All answered' : `${n} of ${total} answered`;
+      done.disabled = n < total;
+    };
+    for (const it of f.redo) {
+      const card = el('section', 'fb-card');
+      const qh = el('div', 'fb-qhead');
+      qh.append(el('h2', null, `Question ${it.n}`), el('span', 'tag', it.paperTitle));
+      const img = el('img', 'fb-qimg'); img.src = '/media/' + encodeURIComponent(it.img); img.alt = `Question ${it.n} from the ${it.paperTitle} homework`;
+      const ch = el('div', 'fb-choices');
+      for (const l of ['A', 'B', 'C', 'D']) {
+        const b = el('button', 'fb-choice', l); b.type = 'button';
+        b.setAttribute('aria-pressed', String(retry[it.q] === l));
+        b.setAttribute('aria-label', `Question ${it.n}: answer ${l}`);
+        b.onclick = async () => {
+          const before = retry[it.q];
+          retry[it.q] = l;
+          for (const x of ch.children) x.setAttribute('aria-pressed', String(x === b));
+          update();
+          try {
+            const r = await fetch(`/api/me/feedback/${encodeURIComponent(f.id)}/retry`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ q: it.q, choice: l }) });
+            if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Not saved');
+          } catch (x) {
+            if (before) retry[it.q] = before; else delete retry[it.q];
+            for (const y of ch.children) y.setAttribute('aria-pressed', String(y.textContent === retry[it.q]));
+            update();
+            toast(x.message.includes('fetch') ? 'Not saved. Check the Wi-Fi and try again' : x.message);
+          }
+        };
+        ch.append(b);
+      }
+      card.append(qh, img, ch);
+      box.append(card);
+    }
+    const bar = el('div', 'fb-done-bar');
+    bar.append(count, done);
+    const confirmBox = el('div', 'fb-confirm'); confirmBox.hidden = true;
+    const yes = el('button', 'btn', 'Show my feedback'); yes.type = 'button';
+    const no = el('button', 'btn quiet', 'Keep working'); no.type = 'button';
+    const p = el('p'); p.append(el('b', null, 'Ready? '), 'Once you see the feedback you can’t change your answers.');
+    const row = el('div', 'row'); row.append(yes, no);
+    confirmBox.append(p, row);
+    done.onclick = () => { confirmBox.hidden = false; confirmBox.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+    no.onclick = () => { confirmBox.hidden = true; };
+    yes.onclick = async () => {
+      yes.disabled = true;
+      try {
+        const r = await fetch(`/api/me/feedback/${encodeURIComponent(f.id)}/done`, { method: 'POST' });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || 'Something went wrong. Try again');
+        renderFbPart2(j); window.scrollTo(0, 0); refreshBadge(false);
+      } catch (x) { yes.disabled = false; toast(x.message.includes('fetch') ? 'No connection. Check the Wi-Fi and try again' : x.message); }
+    };
+    box.append(confirmBox, bar);
+    update();
+  }
+
+  function renderFbPart2(f) {
+    const box = $('feedbackTab');
+    const head = el('div', 'fb-head');
+    head.append(backToList(), el('h1', null, f.title));
+    const retryCard = el('div', 'fb-score');
+    const n = el('div', 'n', String(f.retryRight)); n.append(el('small', null, ` / ${f.total}`));
+    retryCard.append(el('div', 't', 'Your retries'), n, el('div', 'r', 'right second time'));
+    box.replaceChildren(head, scoreCards(f.scores, retryCard),
+      el('p', 'fb-lead', 'For each question you got wrong first time: what you said, why it was incorrect, and why the correct answer is right.'));
+    for (const it of f.feedback) {
+      const ok = it.retry === it.key;
+      const card = el('section', 'fb-card');
+      const qh = el('div', 'fb-qhead');
+      qh.append(el('h2', null, `Question ${it.n}`), el('span', 'tag', (f.redo.find((r) => r.q === it.q) || {}).paperTitle || ''));
+      const pills = el('div', 'fb-pills');
+      pills.append(el('span', 'fb-pill first', `First answer: ${it.chose || '–'}`),
+        el('span', 'fb-pill ' + (ok ? 'ok' : 'no'), `Retry: ${it.retry || '–'} ${ok ? '✓ right' : '✗ still wrong'}`));
+      const det = el('details');
+      det.append(el('summary', null, 'Show the question'));
+      const img = el('img', 'fb-qimg'); img.src = '/media/' + encodeURIComponent(it.img); img.alt = `Question ${it.n}`; img.loading = 'lazy';
+      det.append(img);
+      const chose = el('div', 'fb-answer wrong');
+      chose.append(el('b', null, `You chose ${it.chose || 'nothing'}:`), ' ' + (it.choseText || ''));
+      const said = el('div', 'fb-block');
+      const realReason = it.said && !/^[\s\-–.?]*$/.test(it.said);
+      said.append(el('div', 'fb-label', 'You said'), el('div', 'fb-quote', realReason ? `“${it.said}”` : 'You didn’t give a reason for this one.'));
+      const wrong = el('div', 'fb-block');
+      wrong.append(el('div', 'fb-label bad', 'Why this is incorrect'), el('p', null, it.wrong));
+      const key = el('div', 'fb-answer');
+      key.append(el('b', null, `Correct answer: ${it.key}`), ' ' + (it.keyText || ''));
+      const right = el('div', 'fb-block');
+      right.append(el('div', 'fb-label good', `Why ${it.key} is correct`), el('p', null, it.right));
+      card.append(qh, pills, det, chose, said, wrong, key, right);
+      box.append(card);
+    }
+  }
+
+  // ---------- documents (Documents tab) ----------
+  async function loadDocs() {
+    const box = $('docsTab');
+    const [lessons, fb] = await Promise.all([
+      getJson('/api/me/lessons').catch(() => []),
+      getJson('/api/me/feedback').catch(() => []),
+    ]);
+    const head = el('div', 'fb-head');
+    head.append(el('h1', null, 'Documents'));
+    box.replaceChildren(head);
+
+    const notes = lessons.filter((l) => l.endedAt);
+    const s1 = el('section', 'docs-section');
+    s1.append(el('h2', null, 'Lesson notes'));
+    if (!notes.length) s1.append(el('p', 'muted', 'Your notes from each lesson appear here after your teacher ends the lesson.'));
+    else {
+      const ul = el('ul', 'docs-list');
+      for (const l of notes) {
+        const li = el('li');
+        const info = el('div');
+        info.append(el('strong', null, l.title || fmtDate(l.startedAt)),
+          el('div', 'meta', `${l.title ? fmtDate(l.startedAt) + '. ' : ''}You answered ${l.answered} of ${l.questions}` + (l.stars ? `, ${l.stars} highlighted` : '')));
+        const a = el('a', 'btn quiet small', 'Download notes (PDF)');
+        a.href = `/api/me/lessons/${encodeURIComponent(l.id)}/notes.pdf`;
+        a.setAttribute('download', '');
+        li.append(info, a);
+        ul.append(li);
+      }
+      s1.append(ul, el('p', 'muted small-print', 'On an iPad, open the PDF and use the share button to save it to Files or send it to Notability.'));
+    }
+    box.append(s1);
+
+    if (fb.length) {
+      const s2 = el('section', 'docs-section');
+      s2.append(el('h2', null, 'Homework feedback'));
+      const ul = el('ul', 'docs-list');
+      for (const f of fb) {
+        const li = el('li');
+        const info = el('div');
+        info.append(el('strong', null, f.title),
+          el('div', 'meta', f.done ? `Finished ${fmtDate(f.doneAt)}. ${f.retryRight} of ${f.total} right on your second try` : 'Not finished yet'));
+        const b = el('button', 'btn quiet small', f.done ? 'Read feedback' : 'Carry on'); b.type = 'button';
+        b.onclick = () => { fbOpen = f.id; setPupilTab('feedback'); };
+        li.append(info, b);
+        ul.append(li);
+      }
+      s2.append(ul);
+      box.append(s2);
+    }
   }
 
   start();

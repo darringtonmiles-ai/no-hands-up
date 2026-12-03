@@ -14,6 +14,11 @@
   <span class="brand">Hands Up</span>
   <span id="who" class="who" hidden></span>
 </header>
+<nav id="pupilTabs" class="pupil-tabs" role="tablist" aria-label="Sections" hidden>
+  <button type="button" role="tab" data-tab="lesson" aria-selected="true">Lesson</button>
+  <button type="button" role="tab" data-tab="feedback" aria-selected="false">Feedback <span id="fbBadge" class="badge" hidden></span></button>
+  <button type="button" role="tab" data-tab="docs" aria-selected="false">Documents</button>
+</nav>
 
 <main>
   <!-- Join -->
@@ -75,10 +80,7 @@
       <a id="notesBtn" class="btn big" href="#" download>Download my lesson notes (PDF)</a>
       <p class="muted small-print">On an iPad, open the PDF and use the share button to save it to Files or send it to Notability.</p>
     </div>
-    <div id="past" class="past" hidden>
-      <h2>Earlier lessons</h2>
-      <ul id="pastList"></ul>
-    </div>
+    <button id="toDocs" class="linkish to-docs" type="button" hidden>Notes from earlier lessons are in Documents</button>
   </section>
 
   <!-- Question -->
@@ -124,6 +126,12 @@
     </div>
     <div id="csBody"></div>
   </section>
+
+  <!-- Homework feedback (Feedback tab) -->
+  <section id="feedbackTab" class="screen fb" hidden aria-live="polite"></section>
+
+  <!-- Lesson notes and finished feedback (Documents tab) -->
+  <section id="docsTab" class="screen docs" hidden></section>
 </main>
 
 <div id="pensDown" class="pens-down" hidden role="alertdialog" aria-labelledby="pensTitle">

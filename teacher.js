@@ -101,6 +101,7 @@
     disconnect();
     if (parts[0] === 'set' && parts[1]) return renderSetEditor(parts[1]);
     if (parts[0] === 'settings') return renderSettings();
+    if (parts[0] === 'feedback' && parts[1]) return renderFeedback(parts[1]);
     return renderHome();
   }
   function disconnect() { if (socket) { socket.disconnect(); socket = null; } S.classId = null; S.snap = null; }
@@ -133,7 +134,7 @@
 
   // ---------- home: classes + question sets ----------
   async function renderHome() {
-    const [classes, sets] = await Promise.all([api('GET', '/api/classes'), api('GET', '/api/sets')]);
+    const [classes, sets, fbSets] = await Promise.all([api('GET', '/api/classes'), api('GET', '/api/sets'), api('GET', '/api/feedback').catch(() => [])]);
     const active = classes.filter((c) => !c.archived);
     const archived = classes.filter((c) => c.archived);
     const nameIn = h('input', { class: 'input', placeholder: 'e.g. 12B Physics', maxlength: 60, 'aria-label': 'New class name' });
@@ -171,8 +172,92 @@
           sets.length ? h('ul', { class: 'set-list' }, sets.map((s) => h('li', null,
             h('a', { href: '#/set/' + s.id, text: s.title }),
             h('span', { class: 'muted small-print', text: `${s.items.length} ${s.items.length === 1 ? 'question' : 'questions'}` })))) : null,
-          h('button', { class: 'btn quiet', type: 'button', text: 'New question set', onclick: newSet }))));
+          h('button', { class: 'btn quiet', type: 'button', text: 'New question set', onclick: newSet }),
+          feedbackPanel(fbSets))));
   }
+
+  // ---------- homework feedback ----------
+  // The teacher uploads a feedback file (made outside the app). Pupils see it on their Feedback tab.
+  function feedbackPanel(fbSets) {
+    const file = h('input', { type: 'file', accept: 'application/json,.json', class: 'sr-only', id: 'fbFile' });
+    const msg = h('p', { class: 'muted small-print', role: 'status' });
+    file.addEventListener('change', async () => {
+      const f = file.files[0]; if (!f) return;
+      msg.textContent = 'Uploading…';
+      try {
+        const r = await api('POST', '/api/feedback', JSON.parse(await f.text()));
+        toast(`Feedback added for ${r.pupils} pupils (${r.matched} matched to your class lists)`);
+        location.hash = '#/feedback/' + r.id;
+      } catch (x) { msg.textContent = x instanceof SyntaxError ? 'That file is not a Hands Up feedback file' : x.message; }
+      file.value = '';
+    });
+    return h('section', { class: 'fb-panel' },
+      h('h2', { text: 'Homework feedback' }),
+      h('p', { class: 'muted', text: 'Upload a feedback file. Each pupil sees their scores and the questions to redo on their Feedback tab, then the answers and feedback after they press Done.' }),
+      fbSets.length ? h('ul', { class: 'set-list' }, fbSets.map((f) => h('li', null,
+        h('a', { href: '#/feedback/' + f.id, text: f.title }),
+        h('span', { class: 'muted small-print', text: `${f.done} of ${f.pupils} finished${f.matched < f.pupils ? `, ${f.pupils - f.matched} not matched` : ''}` })))) : null,
+      h('label', { class: 'btn quiet', for: 'fbFile', text: 'Upload feedback file' }), file, msg);
+  }
+
+  async function renderFeedback(id) {
+    let d;
+    try { d = await api('GET', '/api/feedback/' + id); } catch (x) { toast(x.message); location.hash = '#/'; return; }
+    const pupilSelect = (e) => {
+      const sel = h('select', { class: 'input fb-select', 'aria-label': `Hands Up pupil for ${e.name}`, onchange: async () => {
+        await api('POST', `/api/feedback/${id}/entries/${e.id}/assign`, { studentId: sel.value || null });
+        toast(sel.value ? `${e.name} linked` : `${e.name} unlinked`); renderFeedback(id);
+      } }, h('option', { value: '', text: 'Not matched. Pick a pupil…' }));
+      let group = null, last = null;
+      for (const p of d.pupils) {
+        if (p.className !== last) { group = h('optgroup', { label: p.className }); sel.append(group); last = p.className; }
+        group.append(h('option', { value: p.id, text: p.name, selected: e.student && e.student.id === p.id }));
+      }
+      return sel;
+    };
+    const status = (e) => !e.student ? h('span', { class: 'muted', text: 'Can’t see it yet' })
+      : e.done ? h('span', { class: 'fb-status done', text: `Finished ${fmtDate(e.doneAt)}` })
+      : e.answered ? h('span', { class: 'fb-status', text: `Redoing: ${e.answered} of ${e.total}` })
+      : h('span', { class: 'muted', text: e.openedAt ? 'Opened, not started' : 'Not opened yet' });
+    const unmatched = d.entries.filter((e) => !e.student).length;
+    const done = d.entries.filter((e) => e.done);
+    const avgRetry = done.length ? Math.round(done.reduce((a, e) => a + e.retryRight / e.total, 0) / done.length * 100) : null;
+    app.replaceChildren(topbar(h('a', { class: 'btn quiet small', href: '#/', text: 'Back to classes' })),
+      h('main', { class: 'narrow-page wide' },
+        h('div', { class: 'row-between' },
+          h('div', null, h('h1', { text: d.title }),
+            h('p', { class: 'muted', text: `Added ${fmtDate(d.createdAt)}. ${done.length} of ${d.entries.length} pupils finished` + (avgRetry != null ? `; on average they got ${avgRetry}% of their retries right.` : '.') })),
+          h('div', { class: 'btn-row' },
+            h('button', { class: 'btn quiet small', type: 'button', text: 'Rename', onclick: async () => {
+              const n = prompt('Name pupils see for this feedback', d.title); if (!n) return;
+              await api('PATCH', '/api/feedback/' + id, { title: n }); renderFeedback(id);
+            } }),
+            h('button', { class: 'btn danger small', type: 'button', text: 'Delete feedback', onclick: async () => {
+              if (!confirm(`Delete "${d.title}" for every pupil, including their retry answers? This cannot be undone.`)) return;
+              await api('DELETE', '/api/feedback/' + id); toast('Feedback deleted'); location.hash = '#/';
+            } }))),
+        unmatched ? h('p', { class: 'fb-warn', text: `${unmatched} ${unmatched === 1 ? 'name' : 'names'} in the file didn’t match anyone on your class lists. Pick the right pupil for each one below, or add them on the class’s Pupils tab. Matching is tried again whenever you open this page.` }) : null,
+        h('table', { class: 'pupil-table fb-table' },
+          h('thead', null, h('tr', null, h('th', { text: 'Name in the file' }), h('th', { text: 'Hands Up pupil' }),
+            ...d.papers.map((p) => h('th', { text: p.title })), h('th', { text: 'Status' }), h('th', { text: 'Retries right' }), h('th', { text: '' }))),
+          h('tbody', null, d.entries.map((e) => h('tr', null,
+            h('td', null, h('strong', { text: e.name }), e.classHint ? h('div', { class: 'muted small-print', text: e.classHint }) : null),
+            h('td', null, pupilSelect(e)),
+            ...e.scores.map((sc) => h('td', { text: `${sc.score}/${sc.total}` })),
+            h('td', null, status(e)),
+            h('td', { text: e.done ? `${e.retryRight} of ${e.total}` : `– (${e.total} to redo)` }),
+            h('td', { class: 'actions' }, e.answered || e.done ? h('button', { class: 'btn quiet small', type: 'button', text: 'Let them redo it', title: 'Clears their retry answers and hides the answers again', onclick: async () => {
+              if (!confirm(`Clear ${e.name}'s retry answers so they can do them again? The answers and feedback are hidden until they press Done again.`)) return;
+              await api('POST', `/api/feedback/${id}/entries/${e.id}/reset`); toast(`${e.name} can redo it`); renderFeedback(id);
+            } }) : null))))),
+        h('p', { class: 'muted small-print', text: 'Pupils open this on the Feedback tab of their iPad, signed in with their name and PIN. The correct answers are only sent to a pupil’s iPad after they press Done. This page updates itself every 20 seconds.' })));
+    // Keep the progress up to date while the page is open (not while a pupil menu is open).
+    clearTimeout(fbTimer);
+    fbTimer = setTimeout(() => {
+      if (location.hash === '#/feedback/' + id && !(document.activeElement && document.activeElement.tagName === 'SELECT')) renderFeedback(id);
+    }, 20000);
+  }
+  let fbTimer = null;
 
   // ---------- settings ----------
   function renderSettings() {

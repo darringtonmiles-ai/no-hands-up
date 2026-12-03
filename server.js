@@ -439,6 +439,7 @@ app.post('/api/pupils/:id/merge', requireTeacher, (req, res) => {
   const cls = db().classes[from.classId];
   if (cls) delete liveOf(cls).hands[from.id];
   for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === from.id) { sock.emit('signedOut'); sock.disconnect(true); }
+  feedback.onPupilMerged(from.id, into.id);
   delete db().students[from.id];
   store.save();
   broadcast(into.classId);
@@ -463,6 +464,7 @@ app.delete('/api/pupils/:id', requireTeacher, (req, res) => {
     live.board.answerIds = (live.board.answerIds || []).filter((x) => db().answers[x]);
   }
   for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === s.id) { sock.emit('removed'); sock.disconnect(true); }
+  feedback.onPupilDeleted(s.id);
   delete db().students[s.id];
   store.save();
   broadcast(s.classId);
@@ -538,6 +540,9 @@ app.get('/media/:file', (req, res) => {
   res.set('Cache-Control', 'private, max-age=86400');
   res.sendFile(p);
 });
+
+// Homework feedback (Feedback tab for pupils; see feedback.js)
+const feedback = require('./feedback')(app, { store, db, requireTeacher, studentFrom, clean, now, io });
 
 // Backup / restore
 app.get('/api/backup', requireTeacher, (req, res) => {
