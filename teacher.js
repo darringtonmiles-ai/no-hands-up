@@ -102,6 +102,7 @@
     if (parts[0] === 'set' && parts[1]) return renderSetEditor(parts[1]);
     if (parts[0] === 'settings') return renderSettings();
     if (parts[0] === 'feedback' && parts[1]) return renderFeedback(parts[1]);
+    if (parts[0] === 'homework' && parts[1]) return renderHomework(parts[1]);
     return renderHome();
   }
   function disconnect() { if (socket) { socket.disconnect(); socket = null; } S.classId = null; S.snap = null; }
@@ -134,7 +135,7 @@
 
   // ---------- home: classes + question sets ----------
   async function renderHome() {
-    const [classes, sets, fbSets] = await Promise.all([api('GET', '/api/classes'), api('GET', '/api/sets'), api('GET', '/api/feedback').catch(() => [])]);
+    const [classes, sets, fbSets, hwList] = await Promise.all([api('GET', '/api/classes'), api('GET', '/api/sets'), api('GET', '/api/feedback').catch(() => []), api('GET', '/api/homework').catch(() => [])]);
     const active = classes.filter((c) => !c.archived);
     const archived = classes.filter((c) => c.archived);
     const nameIn = h('input', { class: 'input', placeholder: 'e.g. 12B Physics', maxlength: 60, 'aria-label': 'New class name' });
@@ -173,7 +174,147 @@
             h('a', { href: '#/set/' + s.id, text: s.title }),
             h('span', { class: 'muted small-print', text: `${s.items.length} ${s.items.length === 1 ? 'question' : 'questions'}` })))) : null,
           h('button', { class: 'btn quiet', type: 'button', text: 'New question set', onclick: newSet }),
+          homeworkPanel(hwList),
           feedbackPanel(fbSets))));
+  }
+
+  // ---------- homework answered on Hands Up ----------
+  // Upload a homework file, tick the classes, watch the marks come in, check the answer key, then release feedback.
+  const pickJsonFile = (onFile) => {
+    const input = h('input', { type: 'file', accept: 'application/json,.json', class: 'sr-only' });
+    input.addEventListener('change', async () => {
+      const f = input.files[0]; input.value = '';
+      if (!f) return;
+      try { await onFile(JSON.parse(await f.text())); } catch (x) { toast(x instanceof SyntaxError ? 'That file couldn’t be read' : x.message); }
+    });
+    return input;
+  };
+  function homeworkPanel(list) {
+    const file = pickJsonFile(async (j) => {
+      const r = await api('POST', '/api/homework', j);
+      toast(r.classes ? `Homework set for ${r.classes} ${r.classes === 1 ? 'class' : 'classes'}` : 'Homework added. Tick the classes it is for');
+      location.hash = '#/homework/' + r.id;
+    });
+    file.id = 'hwFile';
+    return h('section', { class: 'fb-panel' },
+      h('h2', { text: 'Homework' }),
+      h('p', { class: 'muted', text: 'Pupils answer on their Homework tab: A–D and a reason for each question. You see their marks, then release the feedback when you are ready.' }),
+      list.length ? h('ul', { class: 'set-list' }, list.map((x) => h('li', null,
+        h('a', { href: '#/homework/' + x.id, text: x.title }),
+        h('span', { class: 'muted small-print', text: `${x.classes.join(', ') || 'Not set yet'} · ${x.submitted} of ${x.pupils} submitted${x.released ? ' · feedback released' : ''}` })))) : null,
+      h('label', { class: 'btn quiet', for: 'hwFile', text: 'Upload homework file' }), file);
+  }
+
+  const hwOpenReasons = new Set();
+  let hwTimer = null;
+  async function renderHomework(id) {
+    let d;
+    try { d = await api('GET', '/api/homework/' + id); } catch (x) { toast(x.message); location.hash = '#/'; return; }
+    const reload = () => renderHomework(id);
+    const released = !!d.releasedAt;
+    const setCount = d.pupils.length;
+    const marks = d.pupils.filter((p) => p.mark != null).map((p) => p.mark);
+    const avg = marks.length ? (marks.reduce((a, b) => a + b, 0) / marks.length).toFixed(1) : null;
+    const total = d.questions.length;
+    const status = (p) => p.stage === 'todo' ? (p.answered ? `Answering (${p.answered}/${p.total})` : 'Not started')
+      : p.stage === 'submitted' ? 'Submitted'
+      : p.stage === 'redo' ? (p.redone ? `Redoing (${p.redone}/${p.toRedo})` : 'Feedback released')
+      : 'Finished';
+
+    const classBoxes = h('div', { class: 'hw-classes' }, d.classes.map((c) => h('label', { class: 'hw-class' },
+      h('input', { type: 'checkbox', checked: c.set, onchange: async (e) => {
+        const ids = d.classes.filter((x) => (x.id === c.id ? e.target.checked : x.set)).map((x) => x.id);
+        await api('PATCH', '/api/homework/' + id, { classIds: ids }); toast(e.target.checked ? `Set for ${c.name}` : `Removed from ${c.name}`); reload();
+      } }), ' ' + c.name)));
+
+    const notesFile = pickJsonFile(async (j) => {
+      const r = await api('POST', `/api/homework/${id}/notes`, j);
+      toast(`${r.notes} personal notes added`); reload();
+    });
+    notesFile.id = 'hwNotes';
+    const notesCount = d.pupils.reduce((a, p) => a + (p.notes || 0), 0);
+
+    const pupilRows = d.pupils.map((p) => h('tr', null,
+      h('td', { text: p.className }),
+      h('td', null, h('strong', { text: p.name })),
+      h('td', null, h('span', { class: 'fb-status' + (p.stage === 'finished' ? ' done' : ''), text: status(p) }), p.late ? h('div', { class: 'muted small-print', text: 'submitted after release' }) : null),
+      h('td', { text: p.mark != null ? `${p.mark}/${p.total}` : '–' }),
+      h('td', { text: p.stage === 'finished' && p.toRedo ? `${p.retryRight} of ${p.toRedo}` : p.stage === 'finished' ? 'Full marks' : '–' }),
+      h('td', { class: 'actions' }, p.stage !== 'todo' ? h('button', { class: 'btn quiet small', type: 'button', text: 'Reopen', title: 'Lets them change their answers and submit again', onclick: async () => {
+        if (!confirm(`Reopen ${p.name}'s homework so they can change their answers and submit again?`)) return;
+        await api('POST', `/api/homework/${id}/pupils/${p.id}/reopen`); toast(`${p.name} can edit their answers again`); reload();
+      } }) : null)));
+
+    const qRows = d.questions.map((q) => {
+      const keySel = h('select', { class: 'input hw-key', 'aria-label': `Correct answer for question ${q.n}`, onchange: async () => {
+        await api('PATCH', '/api/homework/' + id, { key: { [q.qid]: keySel.value } }); toast(`Question ${q.n}: answer set to ${keySel.value}`); reload();
+      } }, ['A', 'B', 'C', 'D'].map((l) => h('option', { value: l, text: l, selected: q.key === l })));
+      const byOpt = ['A', 'B', 'C', 'D'].map((l) => {
+        const rs = q.reasons.filter((r) => r.choice === l);
+        return rs.length ? h('div', { class: 'hw-reasons-opt' + (l === q.key ? ' right' : '') },
+          h('h4', { text: `${l}${l === q.key ? ' (correct)' : ''}: ${rs.length}` }),
+          h('ul', null, rs.map((r) => h('li', null, h('b', { text: r.name + ': ' }), r.reason)))) : null;
+      });
+      const det = h('details', { class: 'hw-reasons', open: hwOpenReasons.has(q.qid), ontoggle: (e) => { e.target.open ? hwOpenReasons.add(q.qid) : hwOpenReasons.delete(q.qid); } },
+        h('summary', { text: q.reasons.length ? `Reasons (${q.reasons.length})` : 'No answers yet' }),
+        h('img', { class: 'hw-thumb', src: '/media/' + encodeURIComponent(q.img), alt: `Question ${q.n}`, loading: 'lazy' }), byOpt);
+      return h('tr', null,
+        h('td', null, h('strong', { text: `Q${q.n}` })),
+        h('td', null, keySel),
+        h('td', { text: q.correct != null ? `${q.correct}%` : '–' }),
+        h('td', { class: 'hw-counts' }, ['A', 'B', 'C', 'D'].map((l) => h('span', { class: l === q.key ? 'right' : '', text: `${l} ${q.counts[l] || 0}` }))),
+        h('td', null, det));
+    });
+
+    app.replaceChildren(topbar(h('a', { class: 'btn quiet small', href: '#/', text: 'Back to classes' })),
+      h('main', { class: 'narrow-page wide' },
+        h('div', { class: 'row-between' },
+          h('div', null, h('h1', { text: d.title }),
+            h('p', { class: 'muted', text: `${d.submitted} of ${setCount} pupils submitted` + (avg ? `, average ${avg}/${total}` : '') + '. ' + (released ? `Feedback released ${fmtDate(d.releasedAt)}.` : 'Feedback not released yet.') })),
+          h('div', { class: 'btn-row' },
+            released
+              ? h('button', { class: 'btn quiet', type: 'button', text: 'Hide feedback again', onclick: async () => {
+                  if (!confirm('Hide the marks and feedback from pupils again? Pupils who have already finished keep what they have seen.')) return;
+                  await api('POST', `/api/homework/${id}/release`, { undo: true }); toast('Feedback hidden'); reload();
+                } })
+              : h('button', { class: 'btn', type: 'button', text: 'Release feedback', onclick: async () => {
+                  const notIn = setCount - d.submitted;
+                  if (!confirm(`Release marks and feedback to pupils who have submitted?${notIn ? `\n\n${notIn} pupils haven’t submitted yet. If they submit later they will get their mark straight away.` : ''}\n\nCheck the answer key below first.`)) return;
+                  await api('POST', `/api/homework/${id}/release`); toast('Feedback released'); reload();
+                } }),
+            h('button', { class: 'btn quiet small', type: 'button', text: 'Rename', onclick: async () => {
+              const n = prompt('Name pupils see for this homework', d.title); if (!n) return;
+              await api('PATCH', '/api/homework/' + id, { title: n }); reload();
+            } }),
+            h('button', { class: 'btn danger small', type: 'button', text: 'Delete', onclick: async () => {
+              if (!confirm(`Delete "${d.title}" and every pupil's answers? This cannot be undone.`)) return;
+              await api('DELETE', '/api/homework/' + id); toast('Homework deleted'); location.hash = '#/';
+            } }))),
+        h('section', { class: 'hw-section' }, h('h2', { text: 'Classes' }),
+          d.classes.length ? classBoxes : h('p', { class: 'muted', text: 'Add a class first.' }),
+          setCount ? null : h('p', { class: 'muted small-print', text: 'Tick a class to set the homework. Pupils see it on their Homework tab straight away.' })),
+        h('section', { class: 'hw-section' }, h('h2', { text: 'Personal feedback (optional)' }),
+          h('p', { class: 'muted', text: 'Every wrong answer already gets a general explanation of why that option is wrong. For a personal note on each pupil’s reason, download their answers, have the notes written, then upload the notes file before you release.' + (notesCount ? ` ${notesCount} personal notes added so far.` : '') }),
+          h('div', { class: 'btn-row' },
+            h('a', { class: 'btn quiet small', href: `/api/homework/${id}/export`, download: '', text: 'Download pupils’ answers' }),
+            h('label', { class: 'btn quiet small', for: 'hwNotes', text: 'Upload personal notes' }), notesFile)),
+        h('section', { class: 'hw-section' }, h('h2', { text: 'Pupils' }),
+          setCount ? h('table', { class: 'pupil-table fb-table' },
+            h('thead', null, h('tr', null, ['Class', 'Pupil', 'Status', 'Mark', 'Retries right', ''].map((t) => h('th', { text: t })))),
+            h('tbody', null, pupilRows)) : h('p', { class: 'muted', text: 'No pupils yet.' })),
+        h('section', { class: 'hw-section' }, h('h2', { text: 'Questions and answer key' }),
+          h('p', { class: 'muted small-print', text: 'Change an answer here if the key is wrong: marks update straight away. Open "Reasons" to read what pupils wrote.' }),
+          h('table', { class: 'pupil-table hw-qtable' },
+            h('thead', null, h('tr', null, ['', 'Answer', 'Right', 'Chosen', ''].map((t) => h('th', { text: t })))),
+            h('tbody', null, qRows))),
+        h('p', { class: 'muted small-print', text: 'This page updates itself every 20 seconds. Pupils never see the answer key: their marks and the explanations are only sent after you release feedback and they have redone their wrong answers.' })));
+    clearTimeout(hwTimer);
+    hwTimer = setTimeout(() => {
+      const a = document.activeElement;
+      if (location.hash !== '#/homework/' + id) return;
+      if (a && (a.tagName === 'SELECT' || a.tagName === 'INPUT')) { hwTimer = setTimeout(() => location.hash === '#/homework/' + id && renderHomework(id), 20000); return; }
+      const y = window.scrollY; renderHomework(id).then(() => window.scrollTo(0, y));
+    }, 20000);
   }
 
   // ---------- homework feedback ----------
@@ -502,10 +643,25 @@
       watchVersion(socket);
       socket.on('connect', () => socket.emit('watch', id, (r) => {
         if (r.error) { toast(r.error); location.hash = '#/'; return; }
-        S.snap = r.snapshot; renderClass();
+        S.snap = r.snapshot;
+        S.drafts = new Map((r.drafts || []).map((d) => [d.studentId, d]));
+        renderClass();
       }));
-      socket.on('snapshot', (snap) => { if (snap && snap.class.id === S.classId) { S.snap = snap; refresh(); } });
+      socket.on('snapshot', (snap) => {
+        if (!snap || snap.class.id !== S.classId) return;
+        const qid = snap.question && snap.question.id;
+        if (!S.snap || !S.snap.question || S.snap.question.id !== qid) S.drafts = new Map(); // new question: start fresh
+        S.snap = snap; refresh();
+      });
+      // Answers as they are being written (teacher only, never saved)
+      socket.on('draft', (d) => {
+        if (!S.drafts) S.drafts = new Map();
+        if (d.cleared) S.drafts.delete(d.studentId); else S.drafts.set(d.studentId, d);
+        scheduleDrafts();
+      });
+      socket.on('drafts', (list) => { S.drafts = new Map((list || []).map((d) => [d.studentId, d])); scheduleDrafts(); });
       socket.on('auth-required', () => route());
+      socket.on('quizzes', () => { if (S.tab === 'quizzes') { clearTimeout(S.quizT); S.quizT = setTimeout(buildQuizzesTab, 300); } });
       api('GET', '/api/sets').then((s) => { S.sets = s; if (S.snap) refreshComposerSets(); }).catch(() => {});
     } else if (S.snap) renderClass();
   }
@@ -515,7 +671,7 @@
   function renderClass() {
     const snap = S.snap;
     els = {};
-    const tabs = [['lesson', 'Lesson'], ['leaderboard', 'Leaderboard'], ['pupils', 'Pupils'], ['history', 'Past lessons']];
+    const tabs = [['lesson', 'Lesson'], ['quizzes', 'Quizzes'], ['leaderboard', 'Leaderboard'], ['pupils', 'Pupils'], ['history', 'Past lessons']];
     els.onlineChip = h('span', { class: 'pill' });
     els.tabPanel = h('div', { class: 'tab-panel' });
     els.boardStatus = h('span', { class: 'board-status' });
@@ -537,6 +693,7 @@
     if (S.tab === 'lesson') buildLessonTab();
     else if (S.tab === 'leaderboard') buildLeaderboardTab();
     else if (S.tab === 'pupils') buildPupilsTab();
+    else if (S.tab === 'quizzes') buildQuizzesTab();
     else buildHistoryTab();
     refresh();
   }
@@ -589,6 +746,8 @@
     els.helpSwitch = h('input', { type: 'checkbox', role: 'switch', onchange: () => emit('settings', { helpHand: els.helpSwitch.checked }) });
     els.lbSwitch = h('input', { type: 'checkbox', role: 'switch', onchange: () => emit('settings', { autoLeaderboard: els.lbSwitch.checked }) });
     els.ygSwitch = h('input', { type: 'checkbox', role: 'switch', onchange: () => emit('settings', { showYearGroup: els.ygSwitch.checked }) });
+    els.draftSwitch = h('input', { type: 'checkbox', role: 'switch', onchange: () => emit('settings', { liveDrafts: els.draftSwitch.checked }) });
+    els.pasteSwitch = h('input', { type: 'checkbox', role: 'switch', onchange: () => emit('settings', { blockPaste: els.pasteSwitch.checked }) });
     els.ygHelp = h('span', { class: 'muted small-print' });
     els.ygTitle = h('strong');
     els.endBtn = h('button', { class: 'btn danger', type: 'button', text: 'End lesson', onclick: endLesson });
@@ -611,6 +770,10 @@
         h('label', { class: 'switch-row' }, els.lbSwitch, h('span', null, h('strong', { text: 'Leaderboard after each question' }), h('br'),
           h('span', { class: 'muted small-print', text: 'When you close answers, pupils\u2019 iPads show the leaderboard.' }))),
         h('label', { class: 'switch-row' }, els.ygSwitch, h('span', null, els.ygTitle, h('br'), els.ygHelp)),
+        h('label', { class: 'switch-row' }, els.draftSwitch, h('span', null, h('strong', { text: 'See answers as they\u2019re written' }), h('br'),
+          h('span', { class: 'muted small-print', text: 'Shows pupils\u2019 work in progress to you only. Pupils are told you can see it.' }))),
+        h('label', { class: 'switch-row' }, els.pasteSwitch, h('span', null, h('strong', { text: 'Block pasting' }), h('br'),
+          h('span', { class: 'muted small-print', text: 'Pupils can\u2019t paste text into typed answers. You\u2019ll see if anyone tries.' }))),
         els.endBtn));
     // Main (right)
     els.qHead = h('div', { class: 'q-head' });
@@ -618,7 +781,8 @@
     els.boardBar = h('div', { class: 'board-bar' });
     els.grid = h('div', { class: 'answer-grid' });
     els.waiting = h('div', { class: 'waiting-for' });
-    const main = h('section', { class: 'live-main' }, els.hands, els.qHead, els.boardBar, els.grid, els.waiting);
+    els.drafts = h('section', { class: 'drafts', 'aria-live': 'off' });
+    const main = h('section', { class: 'live-main' }, els.hands, els.qHead, els.boardBar, els.grid, els.drafts, els.waiting);
     els.tabPanel.replaceChildren(h('div', { class: 'lesson-layout' }, left, main));
     refreshComposerSets();
   }
@@ -694,6 +858,8 @@
     els.pensBtn.disabled = !lessonLive;
     els.helpSwitch.checked = !!snap.settings.helpHand;
     els.lbSwitch.checked = snap.settings.autoLeaderboard !== false;
+    els.draftSwitch.checked = snap.settings.liveDrafts !== false;
+    els.pasteSwitch.checked = snap.settings.blockPaste !== false;
     const yg = snap.class.yearGroup;
     els.ygSwitch.checked = !!snap.settings.showYearGroup && !!yg;
     els.ygSwitch.disabled = !yg;
@@ -725,7 +891,7 @@
         h('p', { class: 'muted', text: snap.lesson && snap.lesson.endedAt
           ? 'The last lesson has ended and pupils can download their notes. Asking a question starts a new lesson.'
           : 'Pupils join at this website with the code ' + snap.class.code + '. Ask a question on the left and their answers appear here.' })));
-      els.boardBar.replaceChildren(); els.grid.replaceChildren(); els.waiting.replaceChildren();
+      els.boardBar.replaceChildren(); els.grid.replaceChildren(); els.waiting.replaceChildren(); els.drafts.replaceChildren();
       return;
     }
 
@@ -798,8 +964,43 @@
     const missing = snap.students.filter((s) => !answeredIds.has(s.id));
     els.waiting.replaceChildren(missing.length ? h('div', null,
       h('h3', { text: `Still to answer (${missing.length})` }),
-      h('ul', { class: 'chips' }, missing.map((s) => h('li', { class: 'chip' + (s.online ? '' : ' offline'), title: s.online ? 'Online' : 'Not connected' },
-        h('span', { class: 'dot' + (s.online ? ' on' : '') }), s.name)))) : '');
+      h('ul', { class: 'chips' }, missing.map((s) => h('li', { 'data-sid': s.id, class: 'chip' + (s.online ? '' : ' offline'), title: s.online ? 'Online' : 'Not connected' },
+        h('span', { class: 'dot' + (s.online ? ' on' : '') }), s.name, h('span', { class: 'writing-tag' }))))) : '');
+    renderDrafts();
+    updateChipTags();
+  }
+
+  // "Writing now": pupils' work in progress, updated live.
+  let draftsQueued = false;
+  function scheduleDrafts() {
+    if (draftsQueued) return;
+    draftsQueued = true;
+    setTimeout(() => { draftsQueued = false; if (S.tab === 'lesson' && els.drafts) { renderDrafts(); updateChipTags(); } }, 200);
+  }
+  function updateChipTags() {
+    for (const chip of document.querySelectorAll('.waiting-for .chip')) {
+      const tag = chip.querySelector('.writing-tag');
+      if (tag) tag.textContent = S.drafts && S.drafts.has(chip.dataset.sid) ? 'writing' : '';
+    }
+  }
+  function renderDrafts() {
+    if (!els.drafts) return;
+    const snap = S.snap, q = snap && snap.question;
+    const list = q && !q.closed && S.drafts ? [...S.drafts.values()].filter((d) => d.questionId === q.id) : [];
+    if (!list.length) { els.drafts.replaceChildren(); return; }
+    const answered = new Set(snap.answers.map((a) => a.studentId));
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    els.drafts.replaceChildren(
+      h('div', { class: 'drafts-head' }, h('h3', { text: `Writing now (${list.length})` }),
+        h('span', { class: 'muted small-print', text: 'Updates as they write. Only you can see this.' })),
+      h('div', { class: 'answer-grid' }, list.map((d) => h('article', { class: 'a-card draft' },
+        h('header', null, h('span', { class: 'a-name', text: d.name }),
+          h('span', { class: 'draft-tag', text: answered.has(d.studentId) ? 'Changing their answer' : 'Writing\u2026' })),
+        d.pasteTries ? h('p', { class: 'paste-tag', text: 'Tried to paste' }) : null,
+        h('div', { class: 'a-body' },
+          d.choice != null && q.options ? h('p', { class: 'a-choice' }, h('span', { class: 'letter', text: LETTERS[d.choice] }), q.options[d.choice] || '') : null,
+          d.text ? h('p', { class: 'a-text', text: d.text }) : null,
+          d.sketch ? h('img', { class: 'a-img', src: d.sketch, alt: `${d.name}'s handwriting so far` }) : null)))));
   }
 
   // Board controls for written answers: show picked answers, names on/off.
@@ -829,6 +1030,7 @@
       h('header', null,
         h('span', { class: 'a-name' + (a.starred ? ' hl' : ''), text: a.name }),
         h('span', { class: 'muted small-print', text: fmtTime(a.submittedAt) + (a.edits ? ', edited' : '') })),
+      a.pasteTries ? h('p', { class: 'paste-tag', text: 'Tried to paste' }) : null,
       body,
       a.feedback ? h('p', { class: 'a-feedback', text: a.feedback }) : null,
       h('footer', null,
@@ -971,6 +1173,224 @@
               if (!confirm(`Remove ${p.name} and permanently delete their ${p.answers} answers, drawings and ${p.stars} stars? This cannot be undone.`)) return;
               await api('DELETE', '/api/pupils/' + p.id); toast(`${p.name} removed and their data deleted`); buildPupilsTab();
             } })))))) : h('p', { class: 'muted', text: 'No pupils yet. Add their names above, or pupils can type their name when they join with the code ' + S.snap.class.code + '.' })));
+  }
+
+  // ----- blitz quizzes tab -----
+  // Reads a list pasted from ChatGPT, Claude or anywhere: "Question | answer", "Question? Answer: x",
+  // a question line followed by "Answer: x", or a two-column table. Other accepted answers go after ";".
+  function parseQuizPaste(text) {
+    const items = [];
+    const strip = (x) => x.replace(/\*\*|__|`/g, '').trim();
+    // "a / b" means either answer, except in formulas and numbers (e.g. %ΔQd / %ΔP).
+    const splitAnswers = (a) => {
+      const t = strip(a).replace(/^[("']+|[)"'.]+$/g, '');
+      return t.split(/[\d%Δ]/.test(t) ? /\s*(?:;|\s\|\s)\s*/ : /\s*(?:;|\s\/\s|\s\|\s)\s*/).map((x) => x.trim()).filter(Boolean);
+    };
+    const cleanQ = (q) => strip(q).replace(/^(?:[-*•]\s+)?(?:(?:Q(?:uestion)?\s*)?\d+\s*[.):-]\s*|Q(?:uestion)?\s*[:.]\s*)/i, '').trim();
+    for (let raw of String(text).split(/\r?\n/)) {
+      let line = strip(raw.replace(/^\s*[-*•]\s+/, ''));
+      if (!line) continue;
+      // Table rows: | question | answer |
+      if (/^\|.*\|$/.test(line)) {
+        const cells = line.slice(1, -1).split('|').map((c) => strip(c));
+        if (cells.every((c) => /^:?-{2,}:?$/.test(c) || !c)) continue;
+        if (/^(questions?|q|prompt|#)$/i.test(cells[0]) || (cells[0] === '#' || /^(no\.?|number)$/i.test(cells[0]))) continue;
+        const qc = /^\d+$/.test(cells[0]) ? cells.slice(1) : cells;
+        if (qc[0]) items.push({ text: cleanQ(qc[0]), accept: qc[1] ? splitAnswers(qc[1]) : [] });
+        continue;
+      }
+      // "Answer: x" on its own line belongs to the question above.
+      const ans = /^(?:a|ans|answer|model answer|correct answer)\s*[:\-–—=]\s*(.+)$/i.exec(line);
+      if (ans && items.length && !items[items.length - 1].accept.length) { items[items.length - 1].accept = splitAnswers(ans[1]); continue; }
+      // Headings like "Here are 30 questions:" or "Section 2" are skipped.
+      if (/:$/.test(line) && !/\?/.test(line)) continue;
+      let q = line, a = '';
+      let m;
+      if ((m = /^(.*?)\s*[([]?\b(?:answer|ans)\s*[:=\-–—]\s*(.+?)[)\]]?$/i.exec(line)) && m[1]) { q = m[1]; a = m[2]; }
+      else if (line.includes(' | ')) { const k = line.indexOf(' | '); q = line.slice(0, k); a = line.slice(k + 3); }
+      else if (line.includes('\t')) { const k = line.indexOf('\t'); q = line.slice(0, k); a = line.slice(k + 1); }
+      else if ((m = /^(.*?\S)\s+[–—→]\s+(.+)$/.exec(line)) || (m = /^(.*\?)\s+-\s+(.+)$/.exec(line))) { q = m[1]; a = m[2]; }
+      else if ((m = /^(.*?\?)\s+(\S.*)$/.exec(line))) { q = m[1]; a = m[2]; }
+      q = cleanQ(q);
+      if (q) items.push({ text: q, accept: a ? splitAnswers(a) : [] });
+    }
+    return items.filter((it) => it.text.length > 1);
+  }
+  const fmtDur = (ms) => { const t = Math.round(ms / 1000); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+  const fmtWhen = (ms) => new Date(ms).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  function nextFriday5pm() {
+    const d = new Date();
+    let days = (5 - d.getDay() + 7) % 7;
+    if (days === 0 && d.getHours() >= 17) days = 7;
+    d.setDate(d.getDate() + days); d.setHours(17, 0, 0, 0);
+    return d;
+  }
+  const toLocalInput = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+
+  function newQuizModal() {
+    const title = h('input', { class: 'input', maxlength: 100, placeholder: 'Title, e.g. Elasticity blitz' });
+    const paste = h('textarea', { class: 'input quiz-paste', rows: 10, placeholder: 'What does PED stand for? | Price elasticity of demand\nWhat is the cost of the next best alternative forgone? | Opportunity cost\nA good whose demand falls as income rises? | Inferior good; inferior' });
+    const count = h('input', { class: 'input short', type: 'number', min: 1, max: 200, value: 20 });
+    const minutes = h('select', { class: 'input short' }, [2, 3, 4, 5, 6, 8, 10, 15].map((m) => h('option', { value: m, selected: m === 5, text: `${m} minutes` })));
+    const closes = h('input', { class: 'input', type: 'datetime-local', value: toLocalInput(nextFriday5pm()) });
+    const preview = h('div', { class: 'quiz-preview', 'aria-live': 'polite' });
+    let items = [];
+    const update = () => {
+      items = parseQuizPaste(paste.value);
+      const noAns = items.filter((x) => !x.accept.length).length;
+      const long = items.filter((x) => x.accept.length && x.accept.every((a) => a.split(/\s+/).length > 4)).length;
+      if (items.length && Number(count.value) > items.length) count.value = items.length;
+      if (items.length && count.dataset.touched !== '1') count.value = Math.min(20, items.length);
+      preview.replaceChildren(
+        h('p', { class: 'small-print' + (items.length ? '' : ' muted'), text: items.length
+          ? `${items.length} ${items.length === 1 ? 'question' : 'questions'} found.` + (noAns ? ` ${noAns} without an answer: you’ll mark those yourself.` : '')
+            + (long ? ` ${long} with long answers: pupils rarely type those word for word, so you’ll check more of them. One to three words works best.` : '')
+          : 'Paste your questions to see them here.' }),
+        items.length ? h('ol', { class: 'quiz-preview-list' }, items.slice(0, 60).map((it) => h('li', { class: it.accept.length ? '' : 'no-answer' },
+          h('span', { text: it.text }), h('span', { class: 'qp-a', text: it.accept.length ? it.accept.join('  or  ') : 'No answer' })))) : null);
+    };
+    paste.addEventListener('input', update);
+    count.addEventListener('input', () => { count.dataset.touched = '1'; });
+    update();
+    const m = modal('New blitz quiz', h('div', { class: 'stack' },
+      h('label', { class: 'field' }, h('span', { text: 'Title' }), title),
+      h('div', { class: 'field' },
+        h('span', { text: 'Questions and answers' }),
+        h('p', { class: 'muted small-print', text: 'Paste a list from ChatGPT, Claude or anywhere. One question per line, with the answer after a | (or on the next line starting Answer:). Put other answers you’ll accept after a ; Answers with small typos are marked right automatically.' }),
+        paste),
+      preview,
+      h('div', { class: 'quiz-settings' },
+        h('label', { class: 'field' }, h('span', { text: 'Questions per pupil' }), count),
+        h('label', { class: 'field' }, h('span', { text: 'Time for the whole quiz' }), minutes),
+        h('label', { class: 'field' }, h('span', { text: 'Closes' }), closes)),
+      h('p', { class: 'muted small-print', text: 'Each pupil gets the questions in a different order. If you paste more questions than each pupil gets, each pupil gets a different random selection. Pupils see the answers once the quiz closes.' })),
+      'Set the quiz', () => {
+        if (!items.length) { toast('Paste some questions first'); return false; }
+        const closesAt = closes.value ? new Date(closes.value).getTime() : null;
+        if (closesAt && closesAt <= Date.now()) { toast('The closing time has already passed'); return false; }
+        api('POST', `/api/classes/${S.classId}/quizzes`, { title: title.value, items, count: Number(count.value) || 20, seconds: Number(minutes.value) * 60, closesAt })
+          .then(() => { m.close(); toast('Quiz set. Pupils will see it on their iPads'); buildQuizzesTab(); })
+          .catch((x) => toast(x.message));
+        return false;
+      }, true);
+    title.focus();
+  }
+
+  async function buildQuizzesTab() {
+    if (S.tab !== 'quizzes' || !els.tabPanel) return;
+    if (S.quizId) return buildQuizResults(S.quizId);
+    let list;
+    try { list = await api('GET', `/api/classes/${S.classId}/quizzes`); } catch (x) { toast(x.message); return; }
+    if (S.tab !== 'quizzes' || S.quizId) return;
+    els.tabPanel.replaceChildren(h('div', { class: 'narrow-page wide' },
+      h('div', { class: 'quiz-head' },
+        h('div', null, h('h2', { text: 'Blitz quizzes' }),
+          h('p', { class: 'muted', text: 'Quick-fire typed answers against the clock, done any time before the quiz closes. One go each, no going back, and no copying or pasting. Pupils only see their own score. You choose who gets stars.' })),
+        h('button', { class: 'btn', type: 'button', text: 'New quiz', onclick: newQuizModal })),
+      list.length ? h('ul', { class: 'history quiz-list-t' }, list.map((z) => h('li', null,
+        h('div', null,
+          h('strong', { text: z.title }),
+          h('div', { class: 'muted small-print', text: [
+            `${z.count} questions in ${Math.round(z.seconds / 60)} min${z.bank > z.count ? ` (from ${z.bank})` : ''}`,
+            z.closed ? 'Closed' : z.closesAt ? `Closes ${fmtWhen(z.closesAt)}` : 'No closing time',
+            `${z.finished} of ${z.pupils} done${z.started > z.finished ? `, ${z.started - z.finished} doing it now` : ''}`,
+            z.average != null ? `average ${z.average.toFixed(1)}` : null].filter(Boolean).join('. ') }),
+          z.toCheck ? h('span', { class: 'check-tag', text: `${z.toCheck} ${z.toCheck === 1 ? 'answer' : 'answers'} to check` }) : null),
+        h('div', { class: 'row-actions' },
+          h('button', { class: 'btn small', type: 'button', text: 'Results', onclick: () => { S.quizId = z.id; buildQuizzesTab(); } }))))) :
+        h('p', { class: 'muted', text: 'No quizzes yet. Set one with New quiz.' })));
+  }
+
+  async function buildQuizResults(id) {
+    let r;
+    try { r = await api('GET', `/api/quizzes/${id}/results`); } catch (x) { S.quizId = null; toast(x.message); return buildQuizzesTab(); }
+    if (S.tab !== 'quizzes' || S.quizId !== id) return;
+    const z = r.quiz;
+    const scrollY = window.scrollY;
+    const patch = (body) => api('PATCH', `/api/quizzes/${id}`, body).then(buildQuizzesTab).catch((x) => toast(x.message));
+    const mark = (q, g, right) => api('POST', `/api/quizzes/${id}/mark`, { questionId: q.id, key: g.key, right })
+      .then((x) => { toast(`Marked ${x.marked} ${x.marked === 1 ? 'answer' : 'answers'} ${right ? 'right' : 'wrong'}`); buildQuizzesTab(); }).catch((x) => toast(x.message));
+
+    // Ranking: score, then speed.
+    const done = r.pupils.filter((p) => p.status !== 'new');
+    const notYet = r.pupils.filter((p) => p.status === 'new');
+    let rank = 0;
+    const rows = done.map((p) => {
+      if (p.status === 'done') rank++;
+      const flags = [];
+      if (p.left) flags.push(`Left the quiz ${p.left === 1 ? 'once' : p.left + ' times'}`);
+      if (p.pasteTries) flags.push('Tried to paste');
+      return h('tr', { class: p.star ? 'starred' : '' },
+        h('td', { class: 'rank', text: p.status === 'done' ? String(rank) : '' }),
+        h('td', null, h('strong', { text: p.name })),
+        h('td', null, p.status === 'running' ? h('span', { class: 'muted', text: 'Doing it now' }) :
+          h('span', null, h('strong', { text: `${p.score} / ${p.max}` }), p.toCheck ? h('span', { class: 'muted small-print', text: ` (${p.toCheck} to check)` }) : null)),
+        h('td', { text: p.timeTaken != null ? fmtDur(p.timeTaken) : '' }),
+        h('td', null, flags.length ? h('span', { class: 'flag-tag', text: flags.join('. ') }) : null),
+        h('td', { class: 'row-actions' },
+          p.status === 'done' ? h('button', { class: 'icon-btn star', type: 'button', 'aria-pressed': String(p.star),
+            title: p.star ? 'Take back the star' : 'Give a star (counts on the leaderboard)',
+            onclick: () => api('POST', `/api/quizzes/${id}/star`, { studentId: p.id, starred: !p.star }).then(buildQuizzesTab).catch((x) => toast(x.message)) },
+          svg(ICON.star), p.star ? 'Starred' : 'Star') : null,
+          h('button', { class: 'btn quiet small', type: 'button', text: 'Let them redo it', onclick: async () => {
+            if (!confirm(`Delete ${p.name}'s attempt so they can do the quiz again?`)) return;
+            await api('DELETE', `/api/quizzes/${id}/attempts/${p.id}`).catch((x) => toast(x.message)); buildQuizzesTab();
+          } })));
+    });
+
+    // Answers to check, grouped so one tap marks everyone who wrote the same thing.
+    const checkQs = r.questions.filter((q) => q.toCheck);
+    const groupRow = (q, g, opts = {}) => h('li', { class: 'group-row' },
+      h('div', { class: 'group-main' },
+        h('span', { class: 'group-text', text: g.text }),
+        h('span', { class: 'muted small-print', text: `${g.count} ${g.count === 1 ? 'pupil' : 'pupils'}: ${g.names.join(', ')}` })),
+      h('div', { class: 'row-actions' },
+        opts.onlyRight ? null : h('button', { class: 'btn small ok-btn', type: 'button', text: 'Right', onclick: () => mark(q, g, true) }),
+        opts.onlyWrong ? null : h('button', { class: 'btn quiet small', type: 'button', text: opts.onlyRight ? 'Mark right' : 'Wrong', onclick: () => mark(q, g, !!opts.onlyRight) })));
+
+    // Questions, hardest first, with the most common wrong answers.
+    const stats = r.questions.filter((q) => q.asked).sort((a, b) => a.right / a.asked - b.right / b.asked);
+
+    els.tabPanel.replaceChildren(h('div', { class: 'narrow-page wide' },
+      h('button', { class: 'linkish back-link', type: 'button', text: 'All quizzes', onclick: () => { S.quizId = null; buildQuizzesTab(); } }),
+      h('div', { class: 'quiz-head' },
+        h('div', null, h('h2', { text: z.title }),
+          h('p', { class: 'muted', text: `${z.count} questions in ${Math.round(z.seconds / 60)} min. ${z.closed ? 'Closed: pupils can see the answers.' : z.closesAt ? `Closes ${fmtWhen(z.closesAt)}.` : 'No closing time.'} ${z.finished} of ${z.pupils} done.` })),
+        h('div', { class: 'row-actions' },
+          z.closed ? h('button', { class: 'btn quiet small', type: 'button', text: 'Reopen', onclick: () => patch({ closed: false }) })
+            : h('button', { class: 'btn quiet small', type: 'button', text: 'Close now', title: 'Stops new attempts and shows pupils the answers', onclick: () => patch({ closed: true }) }),
+          h('button', { class: 'btn danger small', type: 'button', text: 'Delete quiz', onclick: async () => {
+            if (!confirm(`Delete "${z.title}" and every pupil's answers to it? Stars given for it are removed too.`)) return;
+            await api('DELETE', `/api/quizzes/${id}`).catch((x) => toast(x.message)); S.quizId = null; buildQuizzesTab();
+          } }))),
+      checkQs.length ? h('section', { class: 'quiz-section' },
+        h('h3', { text: `To check (${checkQs.reduce((t, q) => t + q.toCheck, 0)})` }),
+        h('p', { class: 'muted small-print', text: 'These didn’t match your answer. Marking an answer right also accepts it for anyone who writes the same later.' }),
+        checkQs.map((q) => h('div', { class: 'check-q' },
+          h('p', null, h('strong', { text: q.text })),
+          h('p', { class: 'muted small-print', text: q.accept.length ? `Your answer: ${q.accept.join('  or  ')}` : 'You didn’t give an answer for this one.' }),
+          h('ul', { class: 'groups' }, q.groups.filter((g) => g.right == null).map((g) => groupRow(q, g)))))) : null,
+      h('section', { class: 'quiz-section' },
+        h('h3', { text: 'Ranking' }),
+        h('p', { class: 'muted small-print', text: 'By score, then by time. Pupils don’t see this.' }),
+        done.length ? h('table', { class: 'pupil-table quiz-table' },
+          h('thead', null, h('tr', null, ['', 'Pupil', 'Score', 'Time', '', ''].map((t) => h('th', { text: t })))),
+          h('tbody', null, rows)) : h('p', { class: 'muted', text: 'Nobody has done it yet.' }),
+        notYet.length ? h('p', { class: 'muted small-print', text: `Not done yet: ${notYet.map((p) => p.name).join(', ')}` }) : null),
+      stats.length ? h('section', { class: 'quiz-section' },
+        h('h3', { text: 'Questions, hardest first' }),
+        h('ol', { class: 'q-stats' }, stats.map((q) => {
+          const wrong = q.groups.filter((g) => g.right === false);
+          const pct = Math.round((q.right / q.asked) * 100);
+          return h('li', null,
+            h('div', { class: 'qs-head' },
+              h('strong', { text: q.text }),
+              h('span', { class: 'qs-pct' + (pct < 50 ? ' low' : ''), text: `${q.right} of ${q.asked} right` })),
+            h('p', { class: 'muted small-print', text: (q.accept.length ? `Answer: ${q.accept.join('  or  ')}` : 'No answer given') + (q.skipped ? `. ${q.skipped} skipped` : '') }),
+            wrong.length ? h('details', null, h('summary', { text: `Wrong answers (${wrong.reduce((t, g) => t + g.count, 0)})` }),
+              h('ul', { class: 'groups' }, wrong.map((g) => groupRow(q, g, { onlyRight: true })))) : null);
+        }))) : null));
+    window.scrollTo(0, scrollY);
   }
 
   // ----- past lessons tab -----

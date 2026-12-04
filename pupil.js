@@ -25,19 +25,22 @@
   }
   function applyTab() {
     const joined = lessonScreen !== 'join';
-    $('pupilTabs').hidden = !joined;
-    const tab = joined ? ptab : 'lesson';
-    for (const s of ['join', 'waiting', 'question', 'classScreen']) $(s).hidden = tab !== 'lesson' || s !== lessonScreen;
+    // During a blitz quiz the tabs are hidden, so pupils can't wander off mid-quiz.
+    $('pupilTabs').hidden = !joined || lessonScreen === 'quiz';
+    const tab = joined && lessonScreen !== 'quiz' ? ptab : 'lesson';
+    for (const s of ['join', 'waiting', 'question', 'classScreen', 'quizzes', 'quiz']) $(s).hidden = tab !== 'lesson' || s !== lessonScreen;
+    $('homeworkTab').hidden = tab !== 'homework';
     $('feedbackTab').hidden = tab !== 'feedback';
     $('docsTab').hidden = tab !== 'docs';
     for (const b of $('pupilTabs').querySelectorAll('button')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   }
   function setPupilTab(t) {
-    if (t === ptab) { if (t === 'feedback') { fbOpen = null; loadFeedback(); } return; }
+    if (t === ptab) { if (t === 'feedback') { fbOpen = null; loadFeedback(); } if (t === 'homework') { hwOpen = null; loadHomework(); } return; }
     ptab = t;
     applyTab();
     window.scrollTo(0, 0);
     if (t === 'feedback') loadFeedback();
+    if (t === 'homework') loadHomework();
     if (t === 'docs') loadDocs();
     if (t === 'lesson' && pad) requestAnimationFrame(() => pad.resize());
   }
@@ -164,6 +167,10 @@
     socket.on('lessonEnded', () => toast('The lesson has finished. Your notes are ready'));
     socket.on('feedback', () => { refreshBadge(true); if (ptab === 'feedback' && !fbOpen) loadFeedback(); });
     refreshBadge(false);
+    socket.on('homework', () => { refreshHwBadge(true); if (ptab === 'homework') refreshOpenHomework(); });
+    refreshHwBadge(false);
+    socket.on('quizzes', quizzesChanged);
+    loadQuizList();
     socket.on('disconnect', () => { $('sendStatus').textContent = 'Reconnecting…'; });
     socket.on('connect', () => { if (state) $('sendStatus').textContent = ''; });
   }
@@ -198,8 +205,14 @@
 
     // Whatever the teacher is showing the class (highlighted answers, leaderboard, results) takes the screen,
     // unless this pupil has tapped "Back to my answer" for it.
+    // A question from the teacher takes over from the quiz screens (a running quiz's clock keeps going).
+    if (Q.view && s.question) {
+      if (Q.st && Q.st.status === 'running') toast('Your teacher has asked a question. Your quiz clock is still running');
+      Q.view = null;
+    }
     const scr = s.screen;
-    if (scr && scr.key !== dismissedKey) {
+    if (Q.view) show(Q.view);
+    else if (scr && scr.key !== dismissedKey) {
       renderClassScreen(scr, s);
       show('classScreen');
     } else {
@@ -390,6 +403,7 @@
     qid = q.id;
     sentOnce = !!mine;
     dirty = false;
+    pasteTries = 0;
     lastStarred = !!(mine && mine.starred);
     lastFeedback = (mine && mine.feedback) || '';
 
@@ -435,7 +449,10 @@
       $('answerText').value = (draft && draft.text) || (mine && mine.text) || '';
     }
     if (wm !== 'text') {
-      pad = new DrawPad($('drawArea'), { onChange: () => { saveDraft(); markChanged(); } });
+      pad = new DrawPad($('drawArea'), { onChange: () => { saveDraft(); markChanged(); queueLive('sketch'); } });
+      // The question stays in view above the pen tools when the writing area fills the screen.
+      const reminder = el('p', 'pad-q', q.text || 'Answer the question on the board');
+      $('drawArea').prepend(reminder);
       pad.setBackground(q.image ? '/media/' + encodeURIComponent(q.image) : null).then(() => {
         if (draft && draft.strokes && draft.strokes.length) pad.setStrokes(draft.strokes);
         else if (mine && mine.drawing) pad.setBase('/media/' + encodeURIComponent(mine.drawing));
@@ -444,6 +461,8 @@
     tab = wm === 'draw' ? 'draw' : wm === 'text' ? 'type'
       : ((q.image && q.mode !== 'choice') || (mine && mine.drawing && !mine.text)) ? 'draw' : 'type';
     setTab(tab);
+    // Handwriting-only questions: go straight to the writing area.
+    if (wm === 'draw') setTimeout(() => { if (qid === q.id && !$('question').hidden) bringIntoView($('drawArea')); }, 350);
   }
 
   function setTab(t) {
@@ -465,6 +484,11 @@
   function bringIntoView(el) {
     requestAnimationFrame(() => {
       const r = el.getBoundingClientRect();
+      // The writing area is sized to fill the screen: line its top up with the top of the screen.
+      if (el.id === 'drawArea') {
+        window.scrollTo({ top: Math.max(0, window.scrollY + r.top - 6), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        return;
+      }
       const sendBar = document.querySelector('.send-row');
       const bottomLimit = window.innerHeight - (sendBar ? sendBar.offsetHeight : 0) - 8;
       if (r.top < 70 || r.bottom > bottomLimit) {
@@ -473,7 +497,48 @@
       }
     });
   }
-  $('answerText').addEventListener('input', () => { saveDraft(); markChanged(); });
+  $('answerText').addEventListener('input', () => { saveDraft(); markChanged(); queueLive('text'); });
+
+  // Block pasting (and dragging text in) when the teacher has it switched on.
+  let pasteTries = 0;
+  function blockPaste(e) {
+    if (!state || !state.blockPaste) return;
+    e.preventDefault();
+    pasteTries++;
+    queueLive('text');
+  }
+  $('answerText').addEventListener('paste', blockPaste);
+  $('answerText').addEventListener('drop', blockPaste);
+  $('answerText').addEventListener('beforeinput', (e) => {
+    if (/^insertFrom(Paste|Drop|PasteAsQuotation)$/.test(e.inputType || '')) blockPaste(e);
+  });
+
+  // Live view for the teacher: send work in progress (text straight away, handwriting at most every 2 s).
+  // The server passes it to the teacher only and never saves it.
+  let liveTimer = null, lastSketchAt = 0, sketchChanged = false;
+  function queueLive(kind) {
+    const q = state && state.question;
+    if (!state || !state.liveDrafts || !q || q.closed || !socket) return;
+    if (kind === 'sketch') sketchChanged = true;
+    if (!liveTimer) liveTimer = setTimeout(sendLive, 500);
+  }
+  function sendLive() {
+    liveTimer = null;
+    const q = state && state.question;
+    if (!q || q.closed || !socket || !state.liveDrafts) return;
+    const msg = { questionId: q.id };
+    if (q.mode !== 'draw') msg.text = $('answerText').value;
+    if (q.mode === 'choice') msg.choice = picked;
+    if (pasteTries) msg.pasteTries = pasteTries;
+    if (pad && sketchChanged) {
+      const wait = 2000 - (Date.now() - lastSketchAt);
+      if (wait > 0) { liveTimer = setTimeout(sendLive, wait); return; }
+      msg.sketch = pad.isEmpty() ? null : pad.toThumb();
+      lastSketchAt = Date.now();
+      sketchChanged = false;
+    }
+    socket.emit('draft', msg);
+  }
 
   function markChanged() {
     dirty = true;
@@ -531,6 +596,7 @@
     picked = i;
     for (const b of $('choiceArea').querySelectorAll('.choice')) b.setAttribute('aria-pressed', String(Number(b.dataset.i) === i));
     markChanged();
+    queueLive('choice');
     bringIntoView(tab === 'draw' ? $('drawArea') : $('typeArea'));
     if (tab === 'type') $('answerText').focus({ preventScroll: true });
   }
@@ -553,6 +619,7 @@
       payload.choice = picked;
     }
     if (q.mode !== 'draw') payload.text = $('answerText').value;
+    if (pasteTries) payload.pasteTries = pasteTries;
     if (pad && q.mode !== 'text') {
       if (!pad.isEmpty()) payload.drawing = pad.toDataURL();
       else if (state.myAnswer && state.myAnswer.drawing) payload.clearDrawing = true;
@@ -762,6 +829,279 @@
     }
   }
 
+
+  // ---------- homework (Homework tab) ----------
+  // todo      → answer every question (A–D + a reason), saved as you go, then Submit
+  // submitted → wait for the teacher to release feedback
+  // redo      → see your mark, redo the questions you got wrong, then Done
+  // finished  → your reasons quoted back, why they were wrong, the correct answers and why
+  let hwOpen = null;
+  let hwStage = null;     // stage of the homework on screen, so a teacher's change only redraws it when the stage changes
+  async function refreshOpenHomework() {
+    if (!hwOpen) return loadHomework();
+    const list = await getJson('/api/me/homework').catch(() => null);
+    if (!list) return;
+    const h = list.find((x) => x.id === hwOpen);
+    if (!h) { hwOpen = null; return loadHomework(); }
+    if (h.stage !== hwStage) { toast(h.stage === 'redo' ? 'Your homework feedback is ready' : 'Your homework has been updated', 'star'); openHomework(hwOpen); }
+  }
+  const postJson = async (url, body) => {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Something went wrong. Try again');
+    return j;
+  };
+  const netMsg = (x) => (/fetch|network/i.test(x.message) ? 'Not saved. Check the Wi-Fi and try again' : x.message);
+  const hwStatusText = (h) => h.stage === 'todo' ? (h.answered ? `In progress: ${h.answered} of ${h.total} answered` : `${h.total} questions to answer`)
+    : h.stage === 'submitted' ? 'Submitted. Waiting for your teacher to release feedback'
+    : h.stage === 'redo' ? `Feedback ready: ${h.mark}/${h.total}. Redo ${h.toRedo} ${h.toRedo === 1 ? 'question' : 'questions'}`
+    : `Finished: ${h.mark}/${h.total}` + (h.toRedo ? `, ${h.retryRight} of ${h.toRedo} right on your second try` : '');
+
+  async function refreshHwBadge(announce) {
+    const list = await getJson('/api/me/homework').catch(() => null);
+    if (!list) return;
+    const todo = list.filter((h) => h.stage === 'todo' || h.stage === 'redo').length;
+    $('hwBadge').hidden = !todo;
+    $('hwBadge').textContent = String(todo);
+    if (announce && todo) toast('You have homework to do on the Homework tab', 'star');
+  }
+
+  async function loadHomework() {
+    if (hwOpen) return openHomework(hwOpen);
+    const box = $('homeworkTab');
+    let list;
+    try { list = await getJson('/api/me/homework'); } catch (x) { box.replaceChildren(el('p', 'error', x.message)); return; }
+    const head = el('div', 'fb-head');
+    head.append(el('h1', null, 'Homework'));
+    box.replaceChildren(head);
+    if (!list.length) { box.append(el('p', 'muted', 'No homework here yet. When your teacher sets homework on Hands Up, it appears here.')); return; }
+    const ul = el('ul', 'fb-list');
+    for (const h of list) {
+      const li = el('li');
+      const info = el('div');
+      info.append(el('strong', null, h.title), el('div', 'meta', hwStatusText(h)));
+      const label = { todo: h.answered ? 'Carry on' : 'Start', submitted: 'View', redo: 'See my mark', finished: 'Read feedback' }[h.stage];
+      const b = el('button', 'btn' + (h.stage === 'submitted' || h.stage === 'finished' ? ' quiet' : ''), label);
+      b.type = 'button';
+      b.onclick = () => { hwOpen = h.id; openHomework(h.id); window.scrollTo(0, 0); };
+      li.append(info, b);
+      ul.append(li);
+    }
+    box.append(ul);
+  }
+
+  async function openHomework(id) {
+    const box = $('homeworkTab');
+    let h;
+    try { h = await getJson('/api/me/homework/' + encodeURIComponent(id)); }
+    catch (x) { hwOpen = null; box.replaceChildren(el('p', 'error', x.message)); return; }
+    hwStage = h.stage;
+    if (h.stage === 'todo') return renderHwAnswer(h);
+    if (h.stage === 'submitted') return renderHwSubmitted(h);
+    if (h.stage === 'redo') return renderHwRedo(h);
+    return renderHwFinished(h);
+  }
+  function hwHead(h) {
+    const head = el('div', 'fb-head');
+    const back = el('button', 'linkish fb-back', '‹ All homework'); back.type = 'button';
+    back.onclick = () => { hwOpen = null; loadHomework(); window.scrollTo(0, 0); };
+    head.append(back, el('h1', null, h.title));
+    return head;
+  }
+  function hwQuestionCard(q) {
+    const card = el('section', 'fb-card');
+    const qh = el('div', 'fb-qhead'); qh.append(el('h2', null, `Question ${q.n}`));
+    const img = el('img', 'fb-qimg'); img.src = '/media/' + encodeURIComponent(q.img); img.alt = `Question ${q.n}`;
+    card.append(qh, img);
+    return card;
+  }
+
+  function renderHwAnswer(h) {
+    const box = $('homeworkTab');
+    const state = Object.fromEntries(h.questions.map((q) => [q.qid, { choice: q.choice, reason: q.reason || '' }]));
+    const total = h.questions.length;
+    const lead = el('p', 'fb-lead');
+    lead.append('Answer every question: pick ', el('b', null, 'A, B, C or D'), ' and write ', el('b', null, 'why'),
+      ' you chose it. Your answers save as you go, so you can stop and come back later. When you have finished, press ', el('b', null, 'Submit'), '.');
+    box.replaceChildren(hwHead(h), lead);
+    const count = el('span', 'left');
+    const submit = el('button', 'btn big', 'Submit'); submit.type = 'button';
+    const ok = (s) => s.choice && s.reason.trim().length >= 2;
+    const update = () => {
+      const n = Object.values(state).filter(ok).length;
+      count.textContent = n === total ? 'All answered' : `${n} of ${total} answered with a reason`;
+      submit.disabled = n < total;
+    };
+    for (const q of h.questions) {
+      const card = hwQuestionCard(q);
+      const saved = el('span', 'hw-saved', '');
+      const save = async (body) => {
+        saved.textContent = 'Saving…';
+        try { await postJson(`/api/me/homework/${encodeURIComponent(h.id)}/answer`, { qid: q.qid, ...body }); saved.textContent = 'Saved'; }
+        catch (x) { saved.textContent = 'Not saved'; toast(netMsg(x)); }
+      };
+      const ch = el('div', 'fb-choices');
+      for (const l of ['A', 'B', 'C', 'D']) {
+        const b = el('button', 'fb-choice', l); b.type = 'button';
+        b.setAttribute('aria-pressed', String(state[q.qid].choice === l));
+        b.setAttribute('aria-label', `Question ${q.n}: answer ${l}`);
+        b.onclick = () => {
+          state[q.qid].choice = l;
+          for (const x of ch.children) x.setAttribute('aria-pressed', String(x === b));
+          update(); save({ choice: l });
+        };
+        ch.append(b);
+      }
+      const lab = el('label', 'hw-reason-label', 'Why did you choose this answer?');
+      const ta = el('textarea', 'input hw-reason');
+      ta.rows = 2; ta.maxLength = 1500; ta.value = state[q.qid].reason;
+      ta.placeholder = 'Explain your reasoning, or show your working';
+      const tid = 'r_' + q.qid; ta.id = tid; lab.htmlFor = tid;
+      let timer = null;
+      ta.addEventListener('input', () => {
+        state[q.qid].reason = ta.value; update();
+        clearTimeout(timer); timer = setTimeout(() => save({ reason: ta.value }), 800);
+      });
+      ta.addEventListener('blur', () => { if (timer) { clearTimeout(timer); timer = null; save({ reason: ta.value }); } });
+      const foot = el('div', 'hw-foot'); foot.append(lab, saved);
+      card.append(ch, foot, ta);
+      box.append(card);
+    }
+    const bar = el('div', 'fb-done-bar'); bar.append(count, submit);
+    const confirmBox = el('div', 'fb-confirm'); confirmBox.hidden = true;
+    const yes = el('button', 'btn', 'Submit my homework'); yes.type = 'button';
+    const no = el('button', 'btn quiet', 'Keep checking'); no.type = 'button';
+    const p = el('p'); p.append(el('b', null, 'Ready to submit? '), 'You can’t change your answers after this. Your teacher will release your mark and feedback.');
+    const row = el('div', 'row'); row.append(yes, no);
+    confirmBox.append(p, row);
+    submit.onclick = () => { confirmBox.hidden = false; confirmBox.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+    no.onclick = () => { confirmBox.hidden = true; };
+    yes.onclick = async () => {
+      yes.disabled = true;
+      try {
+        // Make sure the last reason typed is saved before submitting.
+        await Promise.all(h.questions.map((q) => postJson(`/api/me/homework/${encodeURIComponent(h.id)}/answer`, { qid: q.qid, choice: state[q.qid].choice, reason: state[q.qid].reason })));
+        const j = await postJson(`/api/me/homework/${encodeURIComponent(h.id)}/submit`);
+        toast('Homework submitted', 'star'); refreshHwBadge(false);
+        window.scrollTo(0, 0);
+        hwStage = j.stage;
+        if (j.stage === 'submitted') renderHwSubmitted(j); else openHomework(h.id);
+      } catch (x) { yes.disabled = false; toast(netMsg(x)); }
+    };
+    box.append(confirmBox, bar);
+    update();
+  }
+
+  function renderHwSubmitted(h) {
+    const box = $('homeworkTab');
+    const done = el('div', 'hw-submitted');
+    done.append(el('h2', null, 'Submitted ✓'),
+      el('p', null, `You submitted this on ${fmtDate(h.submittedAt)}. When your teacher releases the feedback, you’ll see your mark here and redo the questions you got wrong.`));
+    const det = el('details', 'hw-mine');
+    det.append(el('summary', null, 'Look back at your answers'));
+    const ul = el('ul', 'hw-answers');
+    for (const q of h.questions) {
+      const li = el('li');
+      li.append(el('b', null, `Q${q.n}: ${q.choice || '–'}`), ' ', el('span', 'muted', q.reason || ''));
+      ul.append(li);
+    }
+    det.append(ul);
+    box.replaceChildren(hwHead(h), done, det);
+  }
+
+  function renderHwRedo(h) {
+    const box = $('homeworkTab');
+    const retry = Object.fromEntries(h.redo.filter((r) => r.retry).map((r) => [r.qid, r.retry]));
+    const total = h.redo.length;
+    const score = el('div', 'fb-scores');
+    const c = el('div', 'fb-score'); const n = el('div', 'n', String(h.mark)); n.append(el('small', null, ` / ${h.total}`));
+    c.append(el('div', 't', 'Your mark'), n, el('div', 'r', `${total} to redo`));
+    score.append(c);
+    const lead = el('p', 'fb-lead');
+    lead.append('Have another go at the ', el('b', null, `${total} ${total === 1 ? 'question' : 'questions'}`),
+      ' you got wrong. Read each one again and tap a new answer. When you have done them all, press ', el('b', null, 'Done'),
+      ' to see the correct answers and why your first answer was wrong.');
+    box.replaceChildren(hwHead(h), score, lead);
+    const count = el('span', 'left');
+    const done = el('button', 'btn big', 'Done'); done.type = 'button';
+    const update = () => { const k = Object.keys(retry).length; count.textContent = k === total ? 'All answered' : `${k} of ${total} answered`; done.disabled = k < total; };
+    for (const q of h.redo) {
+      const card = hwQuestionCard(q);
+      const ch = el('div', 'fb-choices');
+      for (const l of ['A', 'B', 'C', 'D']) {
+        const b = el('button', 'fb-choice', l); b.type = 'button';
+        b.setAttribute('aria-pressed', String(retry[q.qid] === l));
+        b.setAttribute('aria-label', `Question ${q.n}: answer ${l}`);
+        b.onclick = async () => {
+          const before = retry[q.qid];
+          retry[q.qid] = l;
+          for (const x of ch.children) x.setAttribute('aria-pressed', String(x === b));
+          update();
+          try { await postJson(`/api/me/homework/${encodeURIComponent(h.id)}/retry`, { qid: q.qid, choice: l }); }
+          catch (x) {
+            if (before) retry[q.qid] = before; else delete retry[q.qid];
+            for (const y of ch.children) y.setAttribute('aria-pressed', String(y.textContent === retry[q.qid]));
+            update(); toast(netMsg(x));
+          }
+        };
+        ch.append(b);
+      }
+      card.append(ch);
+      box.append(card);
+    }
+    const bar = el('div', 'fb-done-bar'); bar.append(count, done);
+    const confirmBox = el('div', 'fb-confirm'); confirmBox.hidden = true;
+    const yes = el('button', 'btn', 'Show my feedback'); yes.type = 'button';
+    const no = el('button', 'btn quiet', 'Keep working'); no.type = 'button';
+    const p = el('p'); p.append(el('b', null, 'Ready? '), 'Once you see the feedback you can’t change your answers.');
+    const row = el('div', 'row'); row.append(yes, no);
+    confirmBox.append(p, row);
+    done.onclick = () => { confirmBox.hidden = false; confirmBox.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+    no.onclick = () => { confirmBox.hidden = true; };
+    yes.onclick = async () => {
+      yes.disabled = true;
+      try { const j = await postJson(`/api/me/homework/${encodeURIComponent(h.id)}/done`); hwStage = j.stage; renderHwFinished(j); window.scrollTo(0, 0); refreshHwBadge(false); }
+      catch (x) { yes.disabled = false; toast(netMsg(x)); }
+    };
+    box.append(confirmBox, bar);
+    update();
+  }
+
+  function renderHwFinished(h) {
+    const box = $('homeworkTab');
+    const scores = el('div', 'fb-scores');
+    const c = el('div', 'fb-score'); const n = el('div', 'n', String(h.mark)); n.append(el('small', null, ` / ${h.total}`));
+    c.append(el('div', 't', 'Your mark'), n, el('div', 'r', 'first attempt'));
+    scores.append(c);
+    if (h.toRedo) {
+      const r = el('div', 'fb-score'); const rn = el('div', 'n', String(h.retryRight)); rn.append(el('small', null, ` / ${h.toRedo}`));
+      r.append(el('div', 't', 'Your retries'), rn, el('div', 'r', 'right second time'));
+      scores.append(r);
+    }
+    box.replaceChildren(hwHead(h), scores);
+    if (!h.toRedo) { box.append(el('p', 'fb-lead', 'Full marks. Every answer was right, so there is nothing to redo. Well done!')); return; }
+    box.append(el('p', 'fb-lead', 'For each question you got wrong first time: what you said, why it was incorrect, and why the correct answer is right.'));
+    for (const it of h.feedback) {
+      const ok = it.retry === it.key;
+      const card = el('section', 'fb-card');
+      const qh = el('div', 'fb-qhead'); qh.append(el('h2', null, `Question ${it.n}`));
+      const pills = el('div', 'fb-pills');
+      pills.append(el('span', 'fb-pill first', `First answer: ${it.chose || '–'}`),
+        el('span', 'fb-pill ' + (ok ? 'ok' : 'no'), `Retry: ${it.retry || '–'} ${ok ? '✓ right' : '✗ still wrong'}`));
+      const det = el('details'); det.append(el('summary', null, 'Show the question'));
+      const img = el('img', 'fb-qimg'); img.src = '/media/' + encodeURIComponent(it.img); img.alt = `Question ${it.n}`; img.loading = 'lazy';
+      det.append(img);
+      const chose = el('div', 'fb-answer wrong'); chose.append(el('b', null, `You chose ${it.chose}:`), ' ' + (it.choseText || ''));
+      const said = el('div', 'fb-block');
+      said.append(el('div', 'fb-label', 'You said'), el('div', 'fb-quote', it.said && it.said.trim() ? `“${it.said}”` : 'You didn’t give a reason for this one.'));
+      const wrong = el('div', 'fb-block'); wrong.append(el('div', 'fb-label bad', 'Why this is incorrect'), el('p', null, it.wrong));
+      const key = el('div', 'fb-answer'); key.append(el('b', null, `Correct answer: ${it.key}`), ' ' + (it.keyText || ''));
+      const right = el('div', 'fb-block'); right.append(el('div', 'fb-label good', `Why ${it.key} is correct`), el('p', null, it.right));
+      card.append(qh, pills, det, chose, said, wrong, key, right);
+      box.append(card);
+    }
+  }
+
   // ---------- documents (Documents tab) ----------
   async function loadDocs() {
     const box = $('docsTab');
@@ -811,6 +1151,262 @@
       s2.append(ul);
       box.append(s2);
     }
+  }
+
+  // ---------- blitz quizzes (any time, outside lessons) ----------
+  // Short typed answers, one question at a time against one countdown for the whole quiz.
+  // No going back, and copying and pasting are off.
+  const Q = { view: null, list: [], st: null, qid: null, pasteTries: 0, offset: 0, sending: false,
+    timeUp: false, away: false, stars: null, els: {} };
+  const QUIZ_GRACE = 2800;
+  const mins = (sec) => sec % 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec / 60} ${sec === 60 ? 'minute' : 'minutes'}`;
+  const clock = (ms) => { const t = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+  const whenCloses = (ms) => new Date(ms).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  // (getJson is shared with the Feedback and Homework tabs above)
+
+  async function loadQuizList() {
+    let list;
+    try { list = await getJson('/api/me/quizzes'); } catch { return; }
+    const starred = new Set(list.filter((z) => z.star).map((z) => z.id));
+    if (Q.stars) for (const id of starred) if (!Q.stars.has(id)) toast('Your teacher gave you a star for a quiz', 'star');
+    Q.stars = starred;
+    Q.list = list;
+    const todo = list.filter((z) => z.status === 'new' && !z.closed).length;
+    const running = list.some((z) => z.status === 'running');
+    $('quizCard').hidden = !list.length;
+    $('quizCardText').textContent = running ? 'You have a quiz in progress. The clock is running.'
+      : todo ? `${todo} ${todo === 1 ? 'quiz' : 'quizzes'} to do` : 'You have done them all. See your scores.';
+    $('quizOpen').textContent = running ? 'Carry on' : 'Open quizzes';
+    if (Q.view === 'quizzes') renderQuizList();
+  }
+  function quizzesChanged() {
+    loadQuizList();
+    if (Q.view === 'quiz' && Q.st && Q.st.status !== 'running') openQuiz(Q.st.id, true);
+  }
+  $('quizOpen').addEventListener('click', () => {
+    const running = Q.list.find((z) => z.status === 'running');
+    if (running) openQuiz(running.id); else showQuizList();
+  });
+  $('quizzesBack').addEventListener('click', () => { Q.view = null; render(state); });
+  function showQuizList() { Q.view = 'quizzes'; renderQuizList(); show('quizzes'); loadQuizList(); window.scrollTo(0, 0); }
+
+  function renderQuizList() {
+    const ul = $('quizList');
+    ul.textContent = '';
+    $('quizEmpty').hidden = !!Q.list.length;
+    for (const z of Q.list) {
+      const li = el('li', 'quiz-item' + (z.status === 'new' ? ' is-new' : ''));
+      const info = el('div');
+      info.append(el('strong', null, z.title));
+      let meta = `${z.questions} ${z.questions === 1 ? 'question' : 'questions'} in ${mins(z.seconds)}`;
+      if (z.closed) meta += '. Closed';
+      else if (z.closesAt) meta += `. Closes ${whenCloses(z.closesAt)}`;
+      info.append(el('div', 'meta', meta));
+      const side = el('div', 'quiz-side');
+      if (z.status === 'done') {
+        const sc = el('span', 'quiz-mini-score', `${z.score} / ${z.max}`);
+        if (z.star) sc.append(el('span', 'hl', ' Star'));
+        side.append(sc);
+        if (z.toCheck) side.append(el('span', 'meta', `${z.toCheck} being checked`));
+      }
+      const b = el('button', 'btn' + (z.status === 'done' ? ' quiet' : ''), z.status === 'new' ? 'Start' : z.status === 'running' ? 'Carry on' : 'See results');
+      b.type = 'button';
+      b.onclick = () => openQuiz(z.id);
+      side.append(b);
+      li.append(info, side);
+      ul.append(li);
+    }
+  }
+
+  async function openQuiz(id, quiet) {
+    let st;
+    try { st = await getJson('/api/me/quizzes/' + encodeURIComponent(id)); } catch { if (!quiet) toast('That quiz could not be opened. Try again'); return; }
+    Q.view = 'quiz';
+    renderQuiz(st);
+    show('quiz');
+  }
+
+  function renderQuiz(st) {
+    const prevStatus = Q.st && Q.st.id === st.id ? Q.st.status : null;
+    Q.st = st;
+    if (st.serverNow) Q.offset = st.serverNow - Date.now();
+    const root = $('quiz');
+    if (st.status === 'new') { Q.qid = null; quizIntro(root, st); return; }
+    if (st.status === 'done') {
+      Q.qid = null;
+      quizResults(root, st);
+      if (prevStatus === 'running') { window.scrollTo(0, 0); loadQuizList(); }
+      return;
+    }
+    if (st.endsAt - (Date.now() + Q.offset) > 0) Q.timeUp = false;
+    if (st.question.id !== Q.qid) buildQuizQuestion(root, st);
+    tickQuiz();
+  }
+
+  function quizIntro(root, st) {
+    root.textContent = '';
+    const box = el('div', 'quiz-intro');
+    box.append(el('h1', null, st.title));
+    box.append(el('p', 'quiz-big', `${st.total} ${st.total === 1 ? 'question' : 'questions'}. ${mins(st.seconds)} for the whole quiz.`));
+    const rules = el('ul', 'quiz-rules');
+    for (const r of ['You get one go. Once you start, the clock keeps going, even if you leave this page.',
+      'Type short answers. Press Return to go to the next question.',
+      'You can’t go back. If you’re stuck, skip it.',
+      'Copying and pasting are switched off, and your teacher can see if you leave the quiz while it’s running.']) rules.append(el('li', null, r));
+    box.append(rules);
+    if (st.closesAt && !st.closed) box.append(el('p', 'muted', `Closes ${whenCloses(st.closesAt)}.`));
+    const row = el('div', 'quiz-actions');
+    const back = el('button', 'btn quiet', 'Back'); back.type = 'button'; back.onclick = showQuizList;
+    if (st.closed) {
+      box.append(el('p', 'error', 'This quiz has closed.'));
+      row.append(back);
+    } else {
+      const go = el('button', 'btn big', 'Start the quiz'); go.type = 'button';
+      go.onclick = async () => {
+        go.disabled = true;
+        try {
+          const r = await fetch(`/api/me/quizzes/${encodeURIComponent(st.id)}/start`, { method: 'POST' });
+          const j = await r.json();
+          if (!r.ok) throw new Error(j.error || 'The quiz could not start');
+          renderQuiz(j);
+          loadQuizList();
+        } catch (x) { toast(x.message); go.disabled = false; }
+      };
+      row.append(back, go);
+    }
+    box.append(row);
+    root.append(box);
+  }
+
+  function buildQuizQuestion(root, st) {
+    const q = st.question;
+    Q.qid = q.id;
+    Q.pasteTries = 0;
+    Q.sending = false;
+    root.textContent = '';
+    const E = Q.els = {};
+    const top = el('div', 'quiz-top');
+    top.append(el('span', 'quiz-count', `Question ${st.index + 1} of ${st.total}`));
+    E.timer = el('span', 'quiz-timer');
+    E.timer.setAttribute('role', 'timer');
+    top.append(E.timer);
+    const prog = el('div', 'quiz-progress'); const fill = el('span'); fill.style.width = (st.index / st.total) * 100 + '%'; prog.append(fill);
+    const card = el('div', 'q-card');
+    card.append(el('p', 'q-text', q.text));
+
+    E.text = el('textarea', 'lined quiz-text');
+    E.text.maxLength = 300; E.text.rows = 2;
+    E.text.placeholder = 'Type your answer';
+    E.text.setAttribute('aria-label', 'Your answer');
+    E.text.setAttribute('autocomplete', 'off'); E.text.setAttribute('autocorrect', 'off'); E.text.setAttribute('autocapitalize', 'off');
+    E.text.spellcheck = false;
+    E.text.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitQuiz(false); } });
+    for (const ev of ['paste', 'drop']) E.text.addEventListener(ev, (e) => { e.preventDefault(); Q.pasteTries++; });
+    E.text.addEventListener('beforeinput', (e) => { if (/^insertFrom(Paste|Drop|PasteAsQuotation)$/.test(e.inputType || '')) { e.preventDefault(); Q.pasteTries++; } });
+
+    const send = el('div', 'send-row');
+    E.status = el('p', 'muted', st.index === 0 ? 'Stuck? Skip it. You can’t come back.' : '');
+    E.skip = el('button', 'btn quiet', 'Skip'); E.skip.type = 'button'; E.skip.onclick = () => submitQuiz(true);
+    E.next = el('button', 'btn big', st.index + 1 === st.total ? 'Finish' : 'Next'); E.next.type = 'button'; E.next.onclick = () => submitQuiz(false);
+    send.append(E.status, E.skip, E.next);
+    root.append(top, prog, card, E.text, send);
+    if (Q.timeUp) { E.next.disabled = E.skip.disabled = true; E.text.readOnly = true; }
+    window.scrollTo(0, 0);
+    E.text.focus({ preventScroll: true });
+  }
+
+  async function submitQuiz(skip) {
+    const st = Q.st;
+    if (!st || st.status !== 'running' || Q.sending) return;
+    const E = Q.els;
+    const text = skip ? '' : E.text.value.trim();
+    if (!skip && !text) {
+      if (!Q.timeUp) { toast('Type an answer, or tap Skip'); E.text.focus(); }
+      return false;
+    }
+    Q.sending = true;
+    for (const b of [E.next, E.skip]) b.disabled = true;
+    try {
+      const r = await fetch(`/api/me/quizzes/${encodeURIComponent(st.id)}/answer`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: st.question.id, text, skip: !!skip, pasteTries: Q.pasteTries }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || 'Not sent');
+      Q.sending = false;
+      renderQuiz(j);
+      return true;
+    } catch (x) {
+      Q.sending = false;
+      if (!Q.timeUp) for (const b of [E.next, E.skip]) b.disabled = false;
+      toast(x.message.includes('fetch') ? 'Not sent. Check the Wi-Fi and try again' : x.message);
+      return false;
+    }
+  }
+
+  setInterval(tickQuiz, 250);
+  function tickQuiz() {
+    const st = Q.st;
+    if (Q.view !== 'quiz' || !st || st.status !== 'running' || !Q.els.timer) return;
+    const left = st.endsAt - (Date.now() + Q.offset);
+    Q.els.timer.textContent = left <= 0 ? 'Time’s up' : clock(left);
+    Q.els.timer.classList.toggle('urgent', left > 0 && left <= 30000);
+    if (left <= 0 && !Q.timeUp) {
+      Q.timeUp = true;
+      const E = Q.els;
+      for (const b of [E.next, E.skip]) b.disabled = true;
+      E.text.readOnly = true;
+      E.status.textContent = 'Time’s up.';
+      const id = st.id;
+      // Send what's typed, then show the results once the server has closed the attempt.
+      Promise.resolve(Q.sending ? null : submitQuiz(false)).finally(() => setTimeout(() => { if (Q.view === 'quiz') openQuiz(id, true); }, QUIZ_GRACE));
+    }
+  }
+
+  // Leaving the quiz while it runs (another app, Slide Over, another tab) is reported to the teacher.
+  function quizAway() {
+    if (Q.away || Q.view !== 'quiz' || !Q.st || Q.st.status !== 'running' || Q.timeUp) return;
+    Q.away = true;
+    try { navigator.sendBeacon(`/api/me/quizzes/${encodeURIComponent(Q.st.id)}/left`); } catch {}
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) quizAway(); else Q.away = false; });
+  window.addEventListener('blur', quizAway);
+  window.addEventListener('focus', () => { Q.away = false; });
+
+  // Nothing on the quiz screens can be copied, selected or long-pressed (typing your own answer still works).
+  for (const ev of ['copy', 'cut', 'contextmenu', 'dragstart']) $('quiz').addEventListener(ev, (e) => e.preventDefault());
+  $('quiz').addEventListener('selectstart', (e) => { if (!e.target.closest || !e.target.closest('textarea')) e.preventDefault(); });
+
+  function quizResults(root, st) {
+    root.textContent = '';
+    const head = el('div', 'cs-head');
+    const t = el('div');
+    t.append(el('h1', null, st.title));
+    t.append(el('p', 'muted', `Finished in ${clock(st.timeTaken)}${st.timeTaken >= st.seconds * 1000 ? ' (time ran out)' : ''}`));
+    const back = el('button', 'btn quiet', 'All quizzes'); back.type = 'button'; back.onclick = showQuizList;
+    head.append(t, back);
+    const score = el('div', 'quiz-score');
+    score.append(el('span', 'quiz-score-n', String(st.score)), el('span', null, `out of ${st.max}`));
+    root.append(head, score);
+    if (st.star) root.append(el('p', 'quiz-note star', 'Your teacher gave you a star for this quiz.'));
+    if (st.toCheck) root.append(el('p', 'quiz-note', `${st.toCheck} ${st.toCheck === 1 ? 'answer is' : 'answers are'} waiting for your teacher to check. Your score may go up.`));
+    if (!st.closed) root.append(el('p', 'muted', st.closesAt ? `The answers appear here when the quiz closes (${whenCloses(st.closesAt)}).` : 'The answers appear here when your teacher closes the quiz.'));
+    const ol = el('ol', 'quiz-results');
+    st.results.forEach((r, i) => {
+      const li = el('li');
+      const m = r.mine;
+      const tag = !m ? ['none', 'Not reached'] : m.skipped ? ['none', 'Skipped'] : m.right === true ? ['right', 'Right'] : m.right === false ? ['wrong', 'Wrong'] : ['check', 'Being checked'];
+      const hd = el('div', 'qr-head');
+      hd.append(el('span', 'qr-n', String(i + 1)), el('p', 'qr-q', r.text), el('span', 'qr-tag ' + tag[0], tag[1]));
+      li.append(hd);
+      if (m && !m.skipped) {
+        const yours = el('div', 'qr-yours');
+        yours.append(el('span', 'qr-label', 'Your answer'), el('p', null, m.text));
+        li.append(yours);
+      }
+      if (r.answer) li.append(el('p', 'qr-answer', `Answer: ${r.answer}`));
+      ol.append(li);
+    });
+    root.append(ol);
   }
 
   start();

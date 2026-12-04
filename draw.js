@@ -82,7 +82,7 @@
 
     setBackground(url) {
       this.bgImage = null;
-      if (!url) { this.W = 1200; this.H = 800; this.resize(); return Promise.resolve(); }
+      if (!url) { this.W = 1200; this.H = 800; this.lastH = null; this.resize(); return Promise.resolve(); }
       return loadImage(url).then((img) => {
         this.bgImage = img;
         const ratio = img.naturalWidth / img.naturalHeight;
@@ -92,21 +92,31 @@
     }
     setBase(url) {
       if (!url) { this.baseImage = null; this.render(); return Promise.resolve(); }
-      return loadImage(url).then((img) => { this.baseImage = img; this.render(); }).catch(() => {});
+      return loadImage(url).then((img) => { this.baseImage = img; this.lastH = null; this.resize(); this.render(); }).catch(() => {});
     }
 
     resize() {
-      // Fit the pad to the width, but keep it short enough that the Send button stays on screen.
+      // Fill the screen: full width, and tall enough to reach from under the tools to the Send button.
+      // On a plain page the writing area grows or shrinks to fit the screen (never cutting off writing);
+      // with a picture it keeps the picture's shape.
       const avail = this.root.clientWidth;
       if (!avail) return;
-      const maxH = Math.max(320, window.innerHeight * 0.74);
+      const sendBar = document.querySelector('.send-row');
+      const above = this.root.getBoundingClientRect().height - this.stage.offsetHeight;
+      const reserved = (above > 0 ? above : 60) + (sendBar ? sendBar.offsetHeight : 80) + 16;
+      const maxH = Math.max(300, window.innerHeight - reserved);
+      if (!this.bgImage) {
+        const wanted = Math.round(this.W * maxH / avail);
+        this.H = Math.max(Math.min(wanted, 2400), this.contentBottom(), 400);
+      }
       const w = Math.round(Math.min(avail, maxH * this.W / this.H));
       const h = Math.round(w * this.H / this.W);
       if (this.stage.style.width !== w + 'px') this.stage.style.width = w + 'px';
       this.stage.style.height = h + 'px';
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
-      if (this.inkCanvas.width === cw && this.inkCanvas.height === ch) return; // nothing changed
+      if (this.inkCanvas.width === cw && this.inkCanvas.height === ch && this.lastH === this.H) return; // nothing changed
+      this.lastH = this.H;
       for (const cv of [this.bgCanvas, this.inkCanvas, this.liveCanvas]) { cv.width = cw; cv.height = ch; }
       this.scale = cw / this.W;
       this.drawBg(this.bgCanvas.getContext('2d'), this.scale);
@@ -136,7 +146,7 @@
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
-      if (this.baseImage) ctx.drawImage(this.baseImage, 0, 0, this.W, this.H);
+      if (this.baseImage) ctx.drawImage(this.baseImage, 0, 0, this.W, this.W * this.baseImage.naturalHeight / this.baseImage.naturalWidth);
       for (const s of this.strokes) drawStroke(ctx, s);
     }
 
@@ -220,10 +230,27 @@
     undo() { if (this.strokes.length) { this.redoStack.push(this.strokes.pop()); this.render(); this.syncBar(); this.onChange(); } }
     redo() { if (this.redoStack.length) { this.strokes.push(this.redoStack.pop()); this.render(); this.syncBar(); this.onChange(); } }
     clear() { this.strokes = []; this.redoStack = []; this.baseImage = null; this.render(); this.syncBar(); this.onChange(); }
+    // Lowest point of anything written, so resizing never cuts writing off.
+    contentBottom() {
+      let b = this.baseImage ? this.W * this.baseImage.naturalHeight / this.baseImage.naturalWidth : 0;
+      for (const st of this.strokes) for (const p of st.pts) if (p[1] + st.size > b) b = p[1] + st.size;
+      return Math.ceil(b + 20);
+    }
     isEmpty() { return !this.strokes.some((s) => s.tool === 'pen') && !this.baseImage; }
 
     getStrokes() { return this.strokes; }
-    setStrokes(s) { this.strokes = Array.isArray(s) ? s : []; this.redoStack = []; this.render(); this.syncBar(); }
+    setStrokes(s) { this.strokes = Array.isArray(s) ? s : []; this.redoStack = []; this.lastH = null; this.resize(); this.render(); this.syncBar(); }
+
+    // Small JPEG of the page for the teacher's live view.
+    toThumb(maxW = 520) {
+      const w = Math.min(maxW, this.W), h = Math.round(w * this.H / this.W), sc = w / this.W;
+      const out = document.createElement('canvas'); out.width = w; out.height = h;
+      const ink = document.createElement('canvas'); ink.width = w; ink.height = h;
+      this.drawBg(out.getContext('2d'), sc);
+      this.render(ink.getContext('2d'), sc);
+      out.getContext('2d').drawImage(ink, 0, 0);
+      return out.toDataURL('image/jpeg', 0.6);
+    }
 
     toDataURL() {
       const out = document.createElement('canvas');

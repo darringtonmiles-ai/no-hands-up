@@ -65,6 +65,8 @@ function liveOf(cls) {
   if (cls.live.locked == null) cls.live.locked = false;
   if (!cls.settings) cls.settings = { helpHand: false };
   if (cls.settings.autoLeaderboard == null) cls.settings.autoLeaderboard = true; // leaderboard on iPads when answers close
+  if (cls.settings.liveDrafts == null) cls.settings.liveDrafts = true;         // teacher sees answers as they are written
+  if (cls.settings.blockPaste == null) cls.settings.blockPaste = true;         // pupils cannot paste into typed answers
   return cls.live;
 }
 const classQuestions = (lessonId) =>
@@ -112,7 +114,7 @@ function publicAnswer(a) {
   const s = db().students[a.studentId];
   return { id: a.id, questionId: a.questionId, studentId: a.studentId, name: s ? s.name : 'Removed pupil',
     text: a.text, drawing: a.drawing, choice: a.choice, submittedAt: a.submittedAt, edits: a.edits || 0, starred: !!a.starred,
-    feedback: a.feedback || '' };
+    feedback: a.feedback || '', pasteTries: a.pasteTries || 0 };
 }
 function tallyFor(q) {
   const counts = q.options.map(() => 0);
@@ -138,6 +140,8 @@ function pupilState(student) {
     myAnswer: mine && { text: mine.text, drawing: mine.drawing, choice: mine.choice, starred: !!mine.starred, feedback: mine.feedback || '' },
     locked: !!live.locked && !!lesson && !lesson.endedAt,
     helpHand: !!cls.settings.helpHand && !!lesson && !lesson.endedAt,
+    liveDrafts: !!cls.settings.liveDrafts,
+    blockPaste: !!cls.settings.blockPaste,
     handUp: !!(cls.settings.helpHand && live.hands[student.id]),
     screen: lesson && !lesson.endedAt ? classScreen(cls, student, q, lesson) : null,
     serverNow: now(),
@@ -336,6 +340,11 @@ function leaderboard(classId, since) {
     if (a.submittedAt >= since) r.answers++;
     if (a.starred && a.starredAt >= since) { r.stars++; r.lastStar = Math.max(r.lastStar, a.starredAt); }
   }
+  // Full marks in a blitz quiz also earns a star.
+  for (const [sid, times] of quizzes.starsFor(classId, since)) {
+    const r = rows.get(sid);
+    if (r) { r.stars += times.length; r.lastStar = Math.max(r.lastStar, ...times); }
+  }
   return [...rows.values()].sort((a, b) => b.stars - a.stars || b.answers - a.answers || a.name.localeCompare(b.name));
 }
 
@@ -419,6 +428,7 @@ app.post('/api/pupils/:id/merge', requireTeacher, (req, res) => {
   const from = db().students[req.params.id];
   const into = db().students[req.body.intoId];
   if (!from || !into || from.id === into.id || from.classId !== into.classId) return res.status(400).json({ error: 'Pick another pupil in the same class' });
+  quizzes.mergePupil(from.id, into.id);
   const intoQs = new Set(Object.values(db().answers).filter((a) => a.studentId === into.id).map((a) => a.questionId));
   let moved = 0;
   for (const a of Object.values(db().answers)) {
@@ -440,6 +450,7 @@ app.post('/api/pupils/:id/merge', requireTeacher, (req, res) => {
   if (cls) delete liveOf(cls).hands[from.id];
   for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === from.id) { sock.emit('signedOut'); sock.disconnect(true); }
   feedback.onPupilMerged(from.id, into.id);
+  homework.onPupilMerged(from.id, into.id);
   delete db().students[from.id];
   store.save();
   broadcast(into.classId);
@@ -465,6 +476,8 @@ app.delete('/api/pupils/:id', requireTeacher, (req, res) => {
   }
   for (const sock of io.sockets.sockets.values()) if (sock.data.studentId === s.id) { sock.emit('removed'); sock.disconnect(true); }
   feedback.onPupilDeleted(s.id);
+  homework.onPupilDeleted(s.id);
+  quizzes.removePupil(s.id);
   delete db().students[s.id];
   store.save();
   broadcast(s.classId);
@@ -543,6 +556,8 @@ app.get('/media/:file', (req, res) => {
 
 // Homework feedback (Feedback tab for pupils; see feedback.js)
 const feedback = require('./feedback')(app, { store, db, requireTeacher, studentFrom, clean, now, io });
+// Homework answered on Hands Up (Homework tab; see homework.js)
+const homework = require('./homework')(app, { store, db, requireTeacher, studentFrom, clean, now, io });
 
 // Backup / restore
 app.get('/api/backup', requireTeacher, (req, res) => {
@@ -669,12 +684,28 @@ function sendPdf(res, lesson, student) {
   }
 }
 
+// ---------- blitz quizzes (any time, outside lessons) ----------
+const quizzes = require('./quiz')({ app, io, store, requireTeacher, studentFrom, clean, now, broadcast });
+
+// ---------- live drafts (teacher-only, memory only) ----------
+const drafts = new Map(); // classId -> Map(studentId -> draft)
+function clearDraft(classId, studentId) {
+  const m = drafts.get(classId);
+  if (m && m.delete(studentId)) io.to('t:' + classId).emit('draft', { studentId, cleared: true });
+}
+function currentDrafts(classId) {
+  const cls = db().classes[classId];
+  const qid = cls && liveOf(cls).questionId;
+  return [...(drafts.get(classId) || new Map()).values()].filter((d) => d.questionId === qid);
+}
+
 // ---------- closing answers and timers ----------
 // Closing answers puts the leaderboard on every iPad (unless the teacher has turned that off),
 // along with any highlighted answers.
 function setClosed(cls, q, closed, quiet) {
   const live = liveOf(cls);
   q.closed = closed;
+  if (closed) { drafts.delete(cls.id); io.to('t:' + cls.id).emit('drafts', []); }
   if (closed) { clearTimer(cls.id); if (q.endsAt && q.endsAt > now()) q.endsAt = now(); }
   else if (q.endsAt && q.endsAt <= now()) q.endsAt = null;
   if (closed && cls.settings.autoLeaderboard) live.board = { ...live.board, view: 'leaderboard', hold: false };
@@ -775,11 +806,35 @@ io.on('connection', (socket) => {
         if (q.mode === 'choice') a.choice = choice;
       } catch (e) { return ack({ error: e.message }); }
       if (!isNew) a.edits = (a.edits || 0) + 1;
+      const tries = Math.min(99, Math.max(0, Number(msg.pasteTries) || 0));
+      if (tries) a.pasteTries = Math.max(a.pasteTries || 0, tries);
       a.submittedAt = now();
       db().answers[a.id] = a;
       store.save();
+      clearDraft(cls.id, s.id);
       broadcast(cls.id);
       ack({ ok: true });
+    });
+
+    // Work in progress, shown live to the teacher only. Kept in memory, never saved.
+    socket.on('draft', (msg) => {
+      const s = db().students[st.id];
+      const cls = s && db().classes[s.classId];
+      if (!cls || !cls.settings.liveDrafts || !msg) return;
+      const live = liveOf(cls);
+      const q = db().questions[msg.questionId];
+      if (!q || q.id !== live.questionId || q.closed || live.locked) return;
+      const last = (drafts.get(cls.id) || new Map()).get(s.id);
+      if (last && now() - last.at < 250) return; // rate limit
+      const sketch = typeof msg.sketch === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(msg.sketch) && msg.sketch.length < 300000
+        ? msg.sketch : (msg.sketch === null ? null : last && last.questionId === q.id ? last.sketch : null);
+      const d = { studentId: s.id, name: s.name, questionId: q.id, text: clean(msg.text, 2000),
+        choice: Number.isInteger(msg.choice) && msg.choice >= 0 && msg.choice < q.options.length ? msg.choice : null,
+        sketch, at: now(), pasteTries: Math.min(99, Math.max(0, Number(msg.pasteTries) || 0)) };
+      if (!d.text && !d.sketch && d.choice == null) { clearDraft(cls.id, s.id); return; }
+      if (!drafts.has(cls.id)) drafts.set(cls.id, new Map());
+      drafts.get(cls.id).set(s.id, d);
+      io.to('t:' + cls.id).emit('draft', d);
     });
     return;
   }
@@ -799,7 +854,7 @@ io.on('connection', (socket) => {
     if (classId) socket.leave('t:' + classId);
     classId = cid;
     socket.join('t:' + cid);
-    ack({ ok: true, snapshot: teacherSnapshot(cid) });
+    ack({ ok: true, snapshot: teacherSnapshot(cid), drafts: currentDrafts(cid) });
   });
 
   function currentLesson(cls) {
@@ -845,6 +900,8 @@ io.on('connection', (socket) => {
     db().questions[q.id] = q;
     live.questionId = q.id;
     live.board = { ...live.board, view: 'question', answerIds: [], hold: false };
+    drafts.delete(cls.id);
+    io.to('t:' + cls.id).emit('drafts', []);
     if (q.endsAt) scheduleTimer(cls, q);
     touch(cls.id);
     ack({ ok: true });
@@ -962,6 +1019,11 @@ io.on('connection', (socket) => {
     }
     if (m.autoLeaderboard != null) cls.settings.autoLeaderboard = !!m.autoLeaderboard;
     if (m.showYearGroup != null) cls.settings.showYearGroup = !!m.showYearGroup;
+    if (m.blockPaste != null) cls.settings.blockPaste = !!m.blockPaste;
+    if (m.liveDrafts != null) {
+      cls.settings.liveDrafts = !!m.liveDrafts;
+      if (!cls.settings.liveDrafts) { drafts.delete(cls.id); io.to('t:' + cls.id).emit('drafts', []); }
+    }
     touch(cls.id);
     ack({ ok: true });
   });
@@ -1001,6 +1063,8 @@ io.on('connection', (socket) => {
     if (q) q.closed = true;
     live.questionId = null;
     clearTimer(cls.id);
+    drafts.delete(cls.id);
+    io.to('t:' + cls.id).emit('drafts', []);
     live.locked = false;
     live.hands = {};
     live.board = { ...live.board, view: 'join', answerIds: [] };

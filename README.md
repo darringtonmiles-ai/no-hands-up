@@ -2,7 +2,7 @@
 
 Live class answers for lessons where pupils have iPads.
 
-- **Pupils** go to your Hands Up web address, type the class code and their name, and answer by typing, handwriting (Apple Pencil or finger) or tapping a multiple-choice option. They only ever see their own answers. Their **Feedback** tab has homework feedback, and their **Documents** tab has the notes from every past lesson.
+- **Pupils** go to your Hands Up web address, type the class code and their name, and answer by typing, handwriting (Apple Pencil or finger) or tapping a multiple-choice option. They only ever see their own answers. Their **Homework** tab has homework to answer, their **Feedback** tab has homework feedback, and their **Documents** tab has the notes from every past lesson.
 - **You** post a question, or a blank one when the question is already on your slide. Answers appear live on your screen. You star the best ones, pick which go on the board, leave private comments, lock iPads with *Pens down*, and see who is stuck if you've turned that on.
 - **The board** (projector) shows only what you choose: the join code, the question, the multiple-choice results, the answers you picked (names hidden unless you switch them on), or the leaderboard.
 - **Leaderboard:** each star is 1 point, counted for each class over today, the last 7 days, the last 30 days or all time. Only you see it until you put it on the board.
@@ -56,6 +56,7 @@ Open http://localhost:3000/teacher on your computer. Pupils on the same Wi-Fi ca
 | See who's stuck | Turn on the **"I'm stuck" hand** for the class. Raised hands appear at the top of your screen, and only you see them. |
 | Multiple choice | Tap a letter to mark the right answer, then **Show results on board**, then **Reveal answer**. |
 | Finish | Press **End lesson**. Pupils get a **Download my lesson notes** button. |
+| Set homework | On the home page, under *Homework*, press **Upload homework file** and tick the classes. Pupils answer on their **Homework** tab: A–D and a reason for every question, then **Submit**. You see marks and reasons straight away, can correct the answer key, and press **Release feedback** when ready. Pupils then redo what they got wrong, press **Done**, and see their reasons quoted back with why they were wrong. |
 | Give homework feedback | On the home page, under *Homework feedback*, press **Upload feedback file**. Each pupil sees their scores and the questions to redo on their **Feedback** tab. They pick a new answer for each, press **Done**, and only then see the correct answers and the written feedback. Open the feedback to see who has finished, link any names that didn't match, or let a pupil redo it. |
 
 **Pupil names and PINs.** On the *Pupils* tab, paste each class list once, one name per line. When pupils join, they type the class code, tap their name, and choose a 4-digit PIN the first time. After that their name only opens with their PIN, so nobody can answer as someone else, and their iPad remembers them so they rarely need it. If a pupil forgets their PIN, press **Reset PIN** and they choose a new one. Pupils whose name isn't on the list can type it themselves. If someone ends up on the list twice (e.g. "Sam" and "Sam K"), use **Merge into…** to combine their answers and stars.
@@ -77,6 +78,7 @@ Open http://localhost:3000/teacher on your computer. Pupils on the same Wi-Fi ca
 |---|---|
 | `server.js` | Web server and live connections |
 | `feedback.js` | Homework feedback (Feedback tab) |
+| `homework.js` | Homework answered on Hands Up (Homework tab) |
 | `store.js` | Saves everything to `DATA_DIR` |
 | `pdf.js` | Pupil lesson notes and class record PDFs |
 | `pptx.js` | Reads PowerPoint files for question import |

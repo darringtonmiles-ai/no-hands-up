@@ -16,6 +16,7 @@
 </header>
 <nav id="pupilTabs" class="pupil-tabs" role="tablist" aria-label="Sections" hidden>
   <button type="button" role="tab" data-tab="lesson" aria-selected="true">Lesson</button>
+  <button type="button" role="tab" data-tab="homework" aria-selected="false">Homework <span id="hwBadge" class="badge" hidden></span></button>
   <button type="button" role="tab" data-tab="feedback" aria-selected="false">Feedback <span id="fbBadge" class="badge" hidden></span></button>
   <button type="button" role="tab" data-tab="docs" aria-selected="false">Documents</button>
 </nav>
@@ -81,6 +82,13 @@
       <p class="muted small-print">On an iPad, open the PDF and use the share button to save it to Files or send it to Notability.</p>
     </div>
     <button id="toDocs" class="linkish to-docs" type="button" hidden>Notes from earlier lessons are in Documents</button>
+    <div id="quizCard" class="quiz-card" hidden>
+      <div>
+        <h2>Blitz quizzes</h2>
+        <p id="quizCardText" class="muted"></p>
+      </div>
+      <button id="quizOpen" class="btn" type="button">Open quizzes</button>
+    </div>
   </section>
 
   <!-- Question -->
@@ -115,6 +123,22 @@
       <button id="sendBtn" class="btn big" type="button">Send answer</button>
     </div>
   </section>
+  <!-- Blitz quizzes: list -->
+  <section id="quizzes" class="screen" hidden>
+    <div class="cs-head">
+      <div>
+        <h1>Blitz quizzes</h1>
+        <p class="muted">Answer as many as you can before the time runs out. One go each, and no going back.</p>
+      </div>
+      <button id="quizzesBack" class="btn quiet" type="button">Back</button>
+    </div>
+    <ul id="quizList" class="quiz-list"></ul>
+    <p id="quizEmpty" class="muted" hidden>No quizzes yet. Your teacher will set them here.</p>
+  </section>
+
+  <!-- Blitz quiz: start, questions, results -->
+  <section id="quiz" class="screen quiz-screen" hidden></section>
+
   <!-- What the teacher is showing the whole class -->
   <section id="classScreen" class="screen class-screen" hidden aria-live="polite">
     <div class="cs-head">
@@ -126,6 +150,9 @@
     </div>
     <div id="csBody"></div>
   </section>
+
+  <!-- Homework answered on Hands Up (Homework tab) -->
+  <section id="homeworkTab" class="screen fb" hidden aria-live="polite"></section>
 
   <!-- Homework feedback (Feedback tab) -->
   <section id="feedbackTab" class="screen fb" hidden aria-live="polite"></section>
